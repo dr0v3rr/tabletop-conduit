@@ -5,6 +5,7 @@ import { POKE5E_STATUSES, poke5eStatusName } from "../src/poke5e/status.js"; // 
 import { buildSheetDto } from "../src/sheet/sheet-pdf.js"; // printable-sheet DTO builder (pure)
 import { expandAttacks } from "../src/compose/index.js"; // fan a FIXED multi-attack move into N cards (pure)
 import { expUntilLevelUp, expProgress, formatExp, MAX_LEVEL } from "../src/poke5e/experience.js"; // EXP maths
+import { hpGainFromTotal } from "../src/poke5e/level-up.js"; // level-up HP rule
 import { scaleDamageDice } from "../src/engine/upcast.js"; // up-cast damage scaling (pure, tested)
 import { longRestUsed, hitDieHealFormula } from "../src/engine/hit-dice.js"; // rest rules (pure, tested)
 import { matchInline, matchBlock, isHrLine, blockTag } from "../src/notebook/markdown.js"; // notebook md shortcuts (pure, tested)
@@ -90,6 +91,8 @@ declare global {
       poke5eRemovePokemon(pokemonId: number): Promise<{ ok: boolean; removed?: boolean; canceled?: boolean; pokemonId?: number; error?: string }>;
       poke5eSetStatus(pokemonId: number, status: string | null): Promise<{ ok: boolean; error?: string }>;
       poke5eSetExp(pokemonId: number, exp: number): Promise<{ ok: boolean; exp?: number; error?: string }>;
+      poke5eLevelUpInfo(): Promise<{ ok: boolean; error?: string; kind?: "pokemon" | "trainer"; name?: string; level?: number; die?: number; conMod?: number; featBonus?: number; mod?: number; average?: number; hpMax?: number; notes?: string[] }>;
+      poke5eLevelUp(fromLevel: number, gain: number): Promise<{ ok: boolean; error?: string; name?: string; level?: number; hpMax?: number; hpCur?: number; gain?: number; notes?: string[] }>;
       poke5ePpItems(): Promise<{ items: { itemId: string; name: string; quantity: number; restore: number; scope: "one" | "all"; effect: string }[]; writable: boolean }>;
       poke5ePokemonMovesPp(pokemonId: number): Promise<{ moves: { learnedId: number; moveId: string; name: string; ppCur: number; ppMax: number }[] }>;
       poke5eUsePpItem(pokemonId: number, itemId: string, learnedId: number | null): Promise<{ ok: boolean; restored?: { learnedId: number; ppCur: number; ppMax: number }[]; itemName?: string; remaining?: number; error?: string }>;
@@ -768,6 +771,8 @@ function render() {
     : "Remove this trainer from your list (stays in poke5e; re-add with its read key)";
   renderEvoBar(isPokemon && writable);
   renderExpBar(isPokemon);
+  ($("levelUpBtn") as HTMLElement).hidden = !(isPoke && writable && (model?.level || 1) < MAX_LEVEL);
+  renderLevelTodo();
   // Restore-PP (Ether/Elixir): poke5e only, needs a write key. Shown on a Pokémon (restores its own
   // moves) and on the trainer (pick a team Pokémon). If the bag has no PP items, the click says so.
   ($("restorePpBtn") as HTMLElement).hidden = !(activeSource === "poke5e" && writable);
@@ -1215,6 +1220,13 @@ function renderBindToken() {
   const b = $("bindToken") as HTMLButtonElement;
   if (boundToken) { b.textContent = `⚔ Unbind “${boundToken.name}”`; b.classList.add("on"); b.title = "Stop driving this token's HP"; }
   else { b.textContent = "⚔ Bind HP to a token…"; b.classList.remove("on"); b.title = "Bind HP to a specific Roll20 token — so multiple same-named NPCs track separately"; }
+  // A poke5e Pokémon with no token bound pulses (here and on the ⋯ button that hides this item) until one is.
+  const needs = activeSource === "poke5e" && activeRef.startsWith("pmon:") && !boundToken;
+  b.classList.toggle("needs-bind", needs);
+  if (needs) b.textContent = "⚔ Bind a Roll20 token to this Pokémon…";
+  const more = $("moreBtn") as HTMLElement;
+  more.classList.toggle("needs-bind", needs);
+  more.title = needs ? "No Roll20 token is bound to this Pokémon — open this menu to bind one" : "Character actions";
 }
 
 // poke5e is the source of truth for character names. When a poke5e Pokémon is bound to a Roll20
@@ -3743,6 +3755,7 @@ populateDamageTypes();
 $("hpDamage").onclick = () => applyHp("damage");
 $("hpHeal").onclick = () => applyHp("heal");
 $("bindToken").onclick = () => toggleBindToken();
+$("levelUpBtn").onclick = () => { void openLevelUp(); };
 ($("hpAmount") as HTMLInputElement).addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter") applyHp("damage"); });
 ($("hpTemp") as HTMLInputElement).addEventListener("change", () => {
   if (!hp) return;
@@ -3885,14 +3898,15 @@ function renderExpBar(isPokemon: boolean) {
   const { pct, readyToLevel } = expProgress(exp, level);
   const until = expUntilLevelUp(exp, level);
   const note = level >= MAX_LEVEL ? "Max level"
-    : readyToLevel ? `⭐ Ready to level up (on poke5e)`
+    : readyToLevel ? `⭐ Ready to level up`
     : `${formatExp(until)} to Lv ${level + 1}`;
   const controls = writable
     ? `<input id="expInput" class="exp-input" type="number" min="0" value="${exp}" title="Set total EXP">`
       + `<span class="exp-add"><input id="expAdd" class="exp-input sm" type="number" min="1" placeholder="+ gained"><button id="expAddBtn" class="mini-btn">Add</button></span>`
     : `<b class="exp-val">${formatExp(exp)}</b>`;
   bar.hidden = false;
-  bar.innerHTML = `<span class="exp-lbl">EXP</span>${controls}<span class="exp-note${readyToLevel ? " ready" : ""}">${note}</span>`
+  const lvlBtn = writable && level < MAX_LEVEL ? `<button id="expLvlBtn" class="mini-btn lvl-btn${readyToLevel ? " ready" : ""}" title="Level up: roll the hit die for HP on Roll20 and save the new level to poke5e">⬆ Level up</button>` : "";
+  bar.innerHTML = `<span class="exp-lbl">EXP</span>${controls}<span class="exp-note${readyToLevel ? " ready" : ""}">${note}</span>${lvlBtn}`
     + `<div class="exp-track"><div class="exp-fill" style="width:${Math.round(pct * 100)}%"></div></div>`;
   if (writable) {
     const inp = document.getElementById("expInput") as HTMLInputElement | null;
@@ -3900,6 +3914,7 @@ function renderExpBar(isPokemon: boolean) {
     const add = document.getElementById("expAdd") as HTMLInputElement | null;
     const addBtn = document.getElementById("expAddBtn");
     if (addBtn) addBtn.onclick = () => { const g = Math.round(Number(add?.value) || 0); if (g) { setExp(exp + g); if (add) add.value = ""; } };
+    const lb = document.getElementById("expLvlBtn"); if (lb) lb.onclick = () => { void openLevelUp(); };
   }
 }
 
@@ -3914,6 +3929,136 @@ async function setExp(newExp: number) {
   const r = pid ? await window.api.poke5eSetExp(Number(pid), next).catch(() => ({ ok: false, error: "failed" } as any)) : { ok: false, error: "No Pokémon loaded" };
   if (!r.ok) { pokeMeta.exp = prev; renderExpBar(true); setStatus(r.error || "Couldn't save EXP", true); return; }
   setStatus(`EXP set to ${formatExp(next)} ✓`);
+}
+
+// ── Level up (poke5e trainer or Pokémon) ───────────────────────────────────────────────────────
+// poke5e's Level Up, minus its choices: +1 level and hit die, and HP from a hit-die roll made publicly
+// on Roll20 (or poke5e's average). Saved straight to poke5e. Choices the level brings (ASI or feat,
+// new moves, a path …) are listed, and stay as a reminder until dismissed — they're made on poke5e.
+type LevelInfo = Awaited<ReturnType<typeof window.api.poke5eLevelUpInfo>>;
+let lvlInfo: LevelInfo | null = null;
+let lvlState: { busy: boolean; msg?: string; err?: boolean; manual?: boolean; done?: { level: number; from: number; to: number; how: string } } = { busy: false };
+
+function ensureLvlOverlay(): HTMLElement {
+  let ov = document.getElementById("lvlWizard");
+  if (!ov) {
+    ov = document.createElement("div"); ov.id = "lvlWizard"; ov.className = "catch-overlay";
+    ov.innerHTML = `<div class="catch-modal evo-modal" role="dialog" aria-modal="true" aria-label="Level up"><button class="cm-x" id="lwX" title="Close">✕</button><div id="lwBody"></div></div>`;
+    document.body.appendChild(ov);
+    ov.addEventListener("click", (e) => { if (e.target === ov && !lvlState.busy) closeLevelUp(); });
+    (ov.querySelector("#lwX") as HTMLElement).onclick = () => { if (!lvlState.busy) closeLevelUp(); };
+    document.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape" && ov!.classList.contains("open") && !lvlState.busy) closeLevelUp(); });
+  }
+  return ov;
+}
+function closeLevelUp() { document.getElementById("lvlWizard")?.classList.remove("open"); lvlInfo = null; }
+
+async function openLevelUp() {
+  if (activeSource !== "poke5e" || !writable) return;
+  const info = await window.api.poke5eLevelUpInfo().catch(() => null);
+  if (!info?.ok) { setStatus(info?.error || "Couldn't start the level-up", true); return; }
+  lvlInfo = info;
+  lvlState = { busy: false };
+  ensureLvlOverlay().classList.add("open");
+  renderLevelUp();
+}
+
+/** "1d8 + 2" style formula text for the dialog. */
+function lvlFormula(i: LevelInfo): string {
+  const m = i.mod || 0;
+  return `1d${i.die}${m ? (m > 0 ? ` + ${m}` : ` − ${Math.abs(m)}`) : ""}`;
+}
+/** Roll20 template-safe text (a nickname mustn't break the {{…}} card). */
+const tplSafe = (t: string) => String(t).replace(/[{}[\]|=]/g, "");
+
+function renderLevelUp() {
+  const body = document.getElementById("lwBody");
+  const i = lvlInfo;
+  if (!body || !i) return;
+  const next = (i.level || 1) + 1;
+  const parts = [`d${i.die}`, `CON ${sgn(i.conMod || 0)}`, i.featBonus ? `Tough +${i.featBonus}` : ""].filter(Boolean).join(" · ");
+  let h = `<div class="cm-head"><div class="cm-name">⬆ Level up ${esc(i.name || "")}</div></div>`;
+  if (lvlState.done) {
+    const d = lvlState.done;
+    h += `<div class="ew-stats">${evoStatRow("Level", d.level - 1, d.level)}${evoStatRow("Max HP", d.from, d.to)}</div>`
+      + `<div class="ew-hp-note">${esc(d.how)} — saved to poke5e ✓</div>`;
+  } else {
+    h += `<div class="ew-stats">${evoStatRow("Level", i.level, next)}${evoStatRow("Hit dice", i.level, next)}`
+      + `<div class="ew-stat"><span class="ew-k">Max HP</span><span class="ew-v chg">${i.hpMax} → ${i.hpMax} + (${esc(lvlFormula(i))})</span></div></div>`
+      + `<div class="ew-hp-note">HP roll: ${esc(parts)}, at least 1. Rolled publicly on Roll20; current HP goes up by the same amount.</div>`;
+  }
+  if (i.notes?.length) h += `<div class="lw-notes"><div class="lw-notes-h">Level ${next} also brings</div><ul>${i.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul></div>`;
+  if (lvlState.msg) h += `<div class="ew-hp-note${lvlState.err ? " err" : ""}">${esc(lvlState.msg)}</div>`;
+  if (lvlState.manual && !lvlState.done) h += `<div class="lw-manual"><input id="lwTotal" class="exp-input" type="number" min="1" max="${Math.max(1, i.die! + (i.mod || 0))}" placeholder="Total"><button class="mini-btn" id="lwManual">Level up with this total</button></div>`;
+  if (lvlState.done) h += `<div class="ew-actions"><button class="mini-btn ew-go" id="lwClose">Done</button></div>`;
+  else h += `<div class="ew-actions"><button class="mini-btn" id="lwCancel" ${lvlState.busy ? "disabled" : ""}>Cancel</button>`
+    + `<button class="mini-btn" id="lwAvg" ${lvlState.busy ? "disabled" : ""} title="poke5e's default instead of a roll">Take the average (+${i.average})</button>`
+    + `<button class="mini-btn ew-go" id="lwRoll" ${lvlState.busy ? "disabled" : ""}>${lvlState.busy ? "🎲 Rolling…" : `🎲 Roll ${esc(lvlFormula(i))} on Roll20`}</button></div>`;
+  body.innerHTML = h;
+  const on = (id: string, f: () => void) => { const el = document.getElementById(id); if (el) el.onclick = f; };
+  on("lwClose", closeLevelUp);
+  on("lwCancel", closeLevelUp);
+  on("lwRoll", () => { void levelUpRoll(); });
+  on("lwAvg", () => { void levelUpAverage(); });
+  on("lwManual", () => {
+    const v = Math.round(Number((document.getElementById("lwTotal") as HTMLInputElement | null)?.value));
+    if (Number.isFinite(v) && v !== 0) void commitLevelUp(hpGainFromTotal(v), `Roll20 total ${v}`);
+  });
+}
+
+async function levelUpRoll() {
+  const i = lvlInfo; if (!i || lvlState.busy) return;
+  lvlState = { busy: true }; renderLevelUp();
+  const next = (i.level || 1) + 1;
+  const total = await rollHpOnVtt(i.die!, i.mod || 0, `${tplSafe(i.name || "")} reaches level ${next}!`);
+  if (total == null) {
+    lvlState = { busy: false, manual: true, err: true, msg: "Couldn't read the roll back from Roll20. If it posted, type its total below; otherwise open a game and roll again." };
+    renderLevelUp();
+    return;
+  }
+  await commitLevelUp(hpGainFromTotal(total), `${pokeRollSpeaker() || "Rolled"} rolled ${total} (${lvlFormula(i)}) on Roll20`);
+}
+
+async function levelUpAverage() {
+  const i = lvlInfo; if (!i || lvlState.busy) return;
+  lvlState = { busy: true }; renderLevelUp();
+  const next = (i.level || 1) + 1;
+  // Still announced on the table, so everyone sees the level-up even without a roll.
+  await say(`&{template:default} {{name=${tplSafe(i.name || "")} reaches level ${next}!}} {{HP gained=${i.average} (average)}}`, pokeRollSpeaker() || undefined);
+  await commitLevelUp(i.average!, `Took the average, +${i.average}`);
+}
+
+async function commitLevelUp(gain: number, how: string) {
+  const i = lvlInfo; if (!i) return;
+  lvlState = { ...lvlState, busy: true }; renderLevelUp();
+  const r = await window.api.poke5eLevelUp(i.level!, gain).catch(() => null);
+  if (!r?.ok) { lvlState = { busy: false, manual: lvlState.manual, err: true, msg: r?.error || "Couldn't save the level-up to poke5e." }; renderLevelUp(); return; }
+  lvlState = { busy: false, done: { level: r.level!, from: i.hpMax!, to: r.hpMax!, how: `${how} → +${r.gain} HP` } };
+  renderLevelUp();
+  const todo = (r.notes || []).filter((n) => /on poke5e/.test(n));
+  saveLevelTodo(activeRef, todo.length ? { level: r.level!, notes: todo } : null);
+  await reloadCurrent(); // new level, HP, hit dice, proficiency, STAB and move dice
+  if (hp) { // the token's bar should show the new max straight away
+    if (boundToken) window.api.r20SetTokenHpById(boundToken.id, hp.current, hp.max).catch(() => {});
+    else if (model?.name) window.api.r20SetTokenHp(model.name, hp.current, hp.max).catch(() => {});
+  }
+  setStatus(`${r.name} is now level ${r.level} — Max HP ${r.hpMax} ✓`);
+}
+
+// The level's choices still to make on poke5e, kept per character until dismissed.
+function loadLevelTodo(ref: string): { level: number; notes: string[] } | null {
+  try { const s = localStorage.getItem("lvlTodo:" + ref); return s ? JSON.parse(s) : null; } catch { return null; }
+}
+function saveLevelTodo(ref: string, todo: { level: number; notes: string[] } | null) {
+  try { if (todo) localStorage.setItem("lvlTodo:" + ref, JSON.stringify(todo)); else localStorage.removeItem("lvlTodo:" + ref); } catch { /* reminder only */ }
+}
+function renderLevelTodo() {
+  const el = $("lvlBanner") as HTMLElement;
+  const todo = activeSource === "poke5e" ? loadLevelTodo(activeRef) : null;
+  if (!todo?.notes?.length) { el.hidden = true; el.innerHTML = ""; return; }
+  el.hidden = false;
+  el.innerHTML = `<span class="asi-txt">⬆ Level ${todo.level}: ${todo.notes.map(esc).join(" ")}</span><button id="lvlDismiss" class="asi-x" title="Done on poke5e — dismiss this reminder">Dismiss</button>`;
+  (document.getElementById("lvlDismiss") as HTMLElement).onclick = () => { saveLevelTodo(activeRef, null); renderLevelTodo(); };
 }
 
 // ── Evolve wizard (matches poke5e: pick target → re-stat AC/HP → spend the ASI → save in place) ──
@@ -3951,11 +4096,11 @@ function pokeRollSpeaker(): string { return boundToken?.name || pokeTrainerName 
 
 // Roll a level's HP on Roll20 (real dice on the VTT), read the total back, and return it. Dedicated
 // path — NOT sendRoll — so combat toggles / the one-off modifier never leak into an HP roll.
-async function rollHpOnVtt(die: number, mod: number, name: string): Promise<number | null> {
+async function rollHpOnVtt(die: number, mod: number, name: string, extraRows = ""): Promise<number | null> {
   const speaker = pokeRollSpeaker();
   const before = new Set((await window.api.roll20Scrape().catch(() => [])).map((r: any) => r.id));
   const modStr = mod ? (mod > 0 ? ` + ${mod}` : ` - ${Math.abs(mod)}`) : "";
-  const card = `&{template:default} {{name=${name}}} {{HP roll=[[1d${die}${modStr}]]}}`;
+  const card = `&{template:default} {{name=${name}}} {{HP roll=[[1d${die}${modStr}]]}}${extraRows}`;
   const inj = await say(card, speaker || undefined);
   if (!inj?.ok) return null;
   const sp = speaker.toLowerCase();

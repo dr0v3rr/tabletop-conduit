@@ -732,7 +732,8 @@ select.upcast:hover { border-color: var(--accent2); }
 .hovertip { position: fixed; z-index: 120; max-width: 360px; background: var(--panel2); border: 1px solid var(--accent2); border-radius: 10px; padding: 9px 11px; box-shadow: 0 12px 34px rgba(0,0,0,.5); pointer-events: none; font-size: 12px; line-height: 1.45; }
 .hovertip[hidden] { display: none; }
 .hovertip .ht-name { font-weight: 700; color: var(--ink); font-size: 12.5px; margin-bottom: 2px; }
-.hovertip .ht-meta { color: var(--accent2); font-size: 10.5px; text-transform: capitalize; margin-bottom: 5px; }
+/* Type · range · PP line: light grey (5.6:1 on the panel) — the purple accent was too dark to read here. */
+.hovertip .ht-meta { color: #d9d9e3; font-weight: 600; font-size: 10.5px; text-transform: capitalize; margin-bottom: 5px; }
 .hovertip .ht-body { color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
 .hovertip .ht-higher { margin-top: 6px; color: var(--muted); font-size: 11px; }
 .hovertip .ht-higher span { color: var(--ink); font-weight: 600; }
@@ -949,3 +950,30 @@ body.dex-open .top, body.dex-open #sheet, body.dex-open #loader { max-width: 400
 .send-pill.unconfirmed { border-left-color: #e0a63a; color: #f3d58f; }
 .send-pill.failed { border-left-color: #d1402e; color: #ff9a8a; }
 @media (prefers-reduced-motion: reduce) { .send-pill { transition: none; } }
+
+/* Level up (poke5e): the EXP-bar button, the dialog's "also brings" list, and the leftover-choices banner. */
+.lvl-btn { margin-left: auto; }
+.lvl-btn.ready { color: #fff; background: var(--accent); border-color: var(--accent); font-weight: 600; }
+.lw-notes { font-size: 11.5px; margin: 4px 0 8px; padding: 7px 9px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.lw-notes-h { font-size: 10px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); margin-bottom: 3px; }
+.lw-notes ul { margin: 0; padding-left: 16px; }
+.lw-notes li { margin: 2px 0; }
+.lw-manual { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
+.lvl-banner { margin: 4px 0 2px; }
+
+/* A poke5e Pokémon with no Roll20 token bound: the ⋯ button and its Bind item slowly shift amber ↔ coral
+   until a token is bound (a steady amber with reduced motion). */
+@keyframes bind-nudge {
+  0%, 100% { border-color: #e0a24a; color: #ffd28a; background: rgba(224, 162, 74, .16); box-shadow: 0 0 0 0 rgba(224, 162, 74, 0); }
+  50% { border-color: #ff7a5c; color: #ffb4a3; background: rgba(255, 122, 92, .26); box-shadow: 0 0 0 4px rgba(255, 122, 92, .35); }
+}
+@keyframes bind-nudge-item {
+  0%, 100% { color: #ffd28a; background: rgba(224, 162, 74, .14); }
+  50% { color: #ffb4a3; background: rgba(255, 122, 92, .22); }
+}
+.more-btn.needs-bind { animation: bind-nudge 2.4s ease-in-out infinite; }
+.mm-item.needs-bind { font-weight: 600; animation: bind-nudge-item 2.4s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .more-btn.needs-bind { animation: none; border-color: #e0a24a; color: #ffd28a; background: rgba(224, 162, 74, .16); }
+  .mm-item.needs-bind { animation: none; color: #ffd28a; background: rgba(224, 162, 74, .14); }
+}

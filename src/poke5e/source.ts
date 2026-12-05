@@ -206,6 +206,19 @@ export async function updatePokemonExp(writeKey: string, pk: any, exp: number): 
   return Number(r) > 0;
 }
 
+/** Level up a Pokémon: full-row upsert overriding level, HP and hit dice (see level-up.ts). */
+export async function levelUpPokemonRow(writeKey: string, pk: any, overrides: Record<string, unknown>): Promise<boolean> {
+  const params = { _write_key: writeKey, ...buildParams(POKEMON_PARAMS, pk, overrides) };
+  const r = await poke5eRpc("update_pokemon", params);
+  return Number(r) > 0;
+}
+
+/** Level up the trainer: full-row upsert overriding level, HP, hit dice (and Pokémon Tracker's rank). */
+export async function levelUpTrainerRow(writeKey: string, row: any, overrides: Record<string, unknown>): Promise<boolean> {
+  const params = { _write_key: writeKey, ...buildParams(TRAINER_PARAMS, row, overrides) };
+  return wrote(await poke5eRpc("update_trainer", params));
+}
+
 /** Update a learned move's PP (targeted RPC — the one poke5e write that isn't a full-row upsert). */
 export async function updateMovePp(writeKey: string, moveRowId: number, moveId: string, ppCur: number, ppMax: number, notes = ""): Promise<boolean> {
   const r = await poke5eRpc("update_move", { _write_key: writeKey, _id: moveRowId, _move_id: moveId, _pp_cur: ppCur, _pp_max: ppMax, _notes: notes });

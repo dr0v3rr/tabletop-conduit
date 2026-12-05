@@ -91,6 +91,12 @@ async function main() {
         const r = await rpc(fn, b);
         isMissingFn(r) ? bad(`${fn} missing (PGRST202)`) : Array.isArray(r.json) ? ok(`${fn} (${r.json.length} rows)`) : bad(`${fn}: unexpected (HTTP ${r.status})`);
       }
+      // Pokémon skills: poke5e's editor writes rank_* (1 proficient, 2 expertise); level-up reads hit_dice_size.
+      if (!pk) skip("Pokémon skill-rank columns (no Pokémon on that trainer)");
+      else {
+        const missing = ["rank_athletics", "rank_animal_handling", "hit_dice_size"].filter((c) => !(c in pk));
+        missing.length ? bad(`get_pokemon rows lack ${missing.join(", ")} — Pokémon skills or level-up HP would be wrong`) : ok("get_pokemon carries skill ranks and the custom hit die");
+      }
       // Per-move customization (to-hit / damage / DC bonuses, custom type & powers) — Conduit applies it.
       const learned = pk ? (await rpc("get_moveset", { _pokemon_id: pk.id })).json?.[0] : null;
       if (!learned) skip("move customization columns (that Pokémon knows no moves)");

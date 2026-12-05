@@ -15,7 +15,8 @@ import { displayCard, toDefaultTemplate, toPlainText } from "../src/roll20/forma
 import { r20TokenExpr } from "../src/roll20/token.js";
 import { ddbSlotsExpr, ddbHitDiceExpr, ddbInventoryExpr, ddbFetchCharExpr, type DdbHitDiceMethod } from "../src/ddb/inject.js";
 import { alwaysPreparedRequests, alwaysPreparedUrl, mergeAlwaysPrepared } from "../src/ddb/always-prepared.js";
-import { extractReadKey, fetchTrainer, trainerToRollModel, trainerExtras, buildInventory, fetchTrainerFeats, updateTrainerHp, updateTrainerMoney, trainerMoney, updatePokemonHp, updatePokemonStatus, updatePokemonExp, updateMovePp, updateInventoryItem, addInventoryItem, removeInventoryItem, fetchItemsCatalog, fetchHeldItems, addHeldItem, removeHeldItem, addPokemonToTeam, removePokemon, evolvePokemon, deleteTrainer, setPoke5eCredentials, getPoke5eCredentials } from "../src/poke5e/source.js";
+import { extractReadKey, fetchTrainer, trainerToRollModel, trainerExtras, buildInventory, fetchTrainerFeats, updateTrainerHp, updateTrainerMoney, trainerMoney, updatePokemonHp, updatePokemonStatus, updatePokemonExp, updateMovePp, updateInventoryItem, addInventoryItem, removeInventoryItem, fetchItemsCatalog, fetchHeldItems, addHeldItem, removeHeldItem, addPokemonToTeam, removePokemon, evolvePokemon, deleteTrainer, setPoke5eCredentials, getPoke5eCredentials, levelUpPokemonRow, levelUpTrainerRow } from "../src/poke5e/source.js";
+import { LEVEL_CAP, pokemonHitDie, trainerHitDie, levelHpMod, averageHpGain, isPossibleGain, levelUpOverrides, pokemonLevelNotes, trainerLevelNotes, trainerAutoOverrides } from "../src/poke5e/level-up.js";
 import { buildPokedex } from "../src/poke5e/pokedex.js";
 import type { DexEntry } from "../src/poke5e/pokedex.js";
 import { isNewer } from "../src/update/version.js";
@@ -2249,6 +2250,73 @@ ipcMain.handle("poke5e-set-exp", async (_e, pokemonId: number, exp: number) => {
     return { ok: true, exp: next };
   } catch (err) {
     return { ok: false, error: String(err) };
+  }
+});
+
+// ── Level up (poke5e's Level Up: +1 level, +1 hit die, HP by a hit-die roll) ──────────────────────
+// Targets whatever is loaded — the trainer or one of its Pokémon. Works from a FRESH row (so a level
+// gained on poke5e meanwhile isn't overwritten) and refuses if the level isn't the one the dialog showed.
+async function levelUpSubject(): Promise<{ kind: "pokemon" | "trainer"; row: any; name: string; die: number; conMod: number; featBonus: number; mod: number; edition: Poke5eEdition } | { error: string }> {
+  if (!poke5eCtx?.writeKey || !current) return { error: "This trainer is read-only (no write key) — level up on poke5e." };
+  const edition = (await poke5eEditions()).rules;
+  if (String(current.id).startsWith("pmon:")) {
+    const pid = Number(String(current.id).slice(5));
+    const team = await fetchPokemon(poke5eCtx.trainerId).catch(() => null);
+    const row = (Array.isArray(team) ? team : []).find((p: any) => p.id === pid);
+    if (!row) return { error: "Couldn't fetch that Pokémon from poke5e." };
+    const [feats, dex] = await Promise.all([fetchPokemonFeats(pid).catch(() => []), ensurePokedex().catch(() => [] as DexEntry[])]);
+    const species = dex.find((e) => e.id === String(row.species));
+    const hp = levelHpMod(row.constitution, (Array.isArray(feats) ? feats : []).map((f: any) => f.name));
+    const name = (row.nickname && String(row.nickname).trim()) || species?.name || row.species || "Pokémon";
+    return { kind: "pokemon", row, name, die: pokemonHitDie(row, species?.hitDice), ...hp, edition };
+  }
+  const row = await fetchTrainer(poke5eCtx.readKey).catch(() => null);
+  if (!row) return { error: "Couldn't fetch the trainer from poke5e." };
+  const feats = await fetchTrainerFeats(poke5eCtx.readKey).catch(() => []);
+  const hp = levelHpMod(row.constitution, feats.map((f) => f.name));
+  return { kind: "trainer", row, name: row.name || "Trainer", die: trainerHitDie(row, edition), ...hp, edition };
+}
+
+ipcMain.handle("poke5e-level-up-info", async () => {
+  try {
+    const s = await levelUpSubject();
+    if ("error" in s) return { ok: false, error: s.error };
+    const level = Number(s.row.level) || 1;
+    if (level >= LEVEL_CAP) return { ok: false, error: `${s.name} is already level ${LEVEL_CAP}.` };
+    const notes = s.kind === "pokemon" ? pokemonLevelNotes(level + 1) : trainerLevelNotes(level + 1, s.edition);
+    return {
+      ok: true, kind: s.kind, name: s.name, level, die: s.die, conMod: s.conMod, featBonus: s.featBonus, mod: s.mod,
+      average: averageHpGain(s.die, s.mod), hpMax: Number(s.row.hp_max) || 0, notes,
+    };
+  } catch (err) {
+    return { ok: false, error: "Couldn't reach poke5e: " + String(err) };
+  }
+});
+
+ipcMain.handle("poke5e-level-up", async (_e, fromLevel: number, gain: number) => {
+  try {
+    const s = await levelUpSubject();
+    if ("error" in s) return { ok: false, error: s.error };
+    const level = Number(s.row.level) || 1;
+    if (level !== Number(fromLevel)) return { ok: false, error: `${s.name} is level ${level} on poke5e now — reload and try again.` };
+    if (level >= LEVEL_CAP) return { ok: false, error: `${s.name} is already level ${LEVEL_CAP}.` };
+    if (!isPossibleGain(Number(gain), s.die, s.mod)) return { ok: false, error: `${gain} isn't a possible HP roll for 1d${s.die}${s.mod ? ` ${s.mod > 0 ? "+" : "−"} ${Math.abs(s.mod)}` : ""}.` };
+    const overrides = levelUpOverrides(s.row, Number(gain));
+    let ok: boolean;
+    if (s.kind === "pokemon") {
+      ok = await levelUpPokemonRow(poke5eCtx!.writeKey, s.row, overrides);
+      if (ok) poke5eCtx!.team.set(s.row.id, { ...s.row, ...Object.fromEntries(Object.entries(overrides).map(([k, v]) => [k.slice(1), v])) });
+    } else {
+      Object.assign(overrides, trainerAutoOverrides(s.row, level + 1));
+      ok = await levelUpTrainerRow(poke5eCtx!.writeKey, s.row, overrides);
+      if (ok) poke5eCtx!.trainerRow = { ...s.row, ...Object.fromEntries(Object.entries(overrides).map(([k, v]) => [k.slice(1), v])) };
+    }
+    if (!ok) return { ok: false, error: "poke5e didn't apply the level-up (check your write key)." };
+    schedulePoke5ePaneRefresh();
+    const notes = s.kind === "pokemon" ? pokemonLevelNotes(level + 1) : trainerLevelNotes(level + 1, s.edition);
+    return { ok: true, name: s.name, level: level + 1, hpMax: overrides._hp_max, hpCur: overrides._hp_cur, gain: Number(gain), notes };
+  } catch (err) {
+    return { ok: false, error: "Couldn't reach poke5e: " + String(err) };
   }
 });
 

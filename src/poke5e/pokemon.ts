@@ -568,8 +568,13 @@ export function pokemonToCharacter(
   const specBonus = specSkillBonus(trainerSpecCounts, pokemonTypes(pk));
   const skills = {} as Record<SkillKey, SkillValue>;
   for (const s of SKILLS) {
-    const proficient = !!pk[`prof_${s.key.replace(/-/g, "_")}`];
-    skills[s.key] = { mod: abilities[s.ability].mod + (proficient ? profBonus : 0) + specBonus, ability: s.ability, proficient, expertise: false };
+    // poke5e's editor writes a rank (1 proficient, 2 expertise) to rank_*; the older prof_* flag only
+    // counts when there's no rank — the same rule as poke5e's consolidateSkillRankProfAndRank.
+    const col = s.key.replace(/-/g, "_");
+    const rank = (Number(pk[`rank_${col}`]) || 0) > 0 ? Number(pk[`rank_${col}`]) : pk[`prof_${col}`] ? 1 : 0;
+    const proficient = rank >= 1, expertise = rank >= 2;
+    const bonus = expertise ? profBonus * 2 : proficient ? profBonus : 0;
+    skills[s.key] = { mod: abilities[s.ability].mod + bonus + specBonus, ability: s.ability, proficient, expertise };
   }
   const passive = (k: SkillKey) => 10 + skills[k].mod;
   const maxHp = Number(pk.hp_max) || 0;

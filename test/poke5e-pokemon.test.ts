@@ -123,6 +123,13 @@ describe('poke5e pokemonToCharacter', () => {
     expect(model.saves.DEX).toEqual({ mod: 6, proficient: true });
     expect(hp).toEqual({ current: 22, max: 30, temp: 0, removed: 8 });
   });
+  it('reads skills from poke5e\'s rank columns (expertise doubles), falling back to the old prof flag', () => {
+    const ranked = { ...pk, prof_athletics: true, rank_stealth: 2, rank_perception: 1, prof_perception: false };
+    const { model: m } = pokemonToCharacter(ranked, [], {});
+    expect(m.skills.athletics).toMatchObject({ mod: 5, proficient: true, expertise: false }); // no rank → prof flag: STR +2 + PB 3
+    expect(m.skills.stealth).toMatchObject({ mod: 9, proficient: true, expertise: true }); // DEX +3 + 2×PB 3
+    expect(m.skills.perception).toMatchObject({ mod: 3, proficient: true }); // rank 1 wins over a stale false flag
+  });
   it('exposes moves as rollable spells (plus the universal Struggle)', () => {
     expect(spellcasting.spells.map((s: any) => s.name)).toEqual(['Flamethrower', 'Tackle', 'Struggle']);
     expect(spellcasting.spells[1]).toMatchObject({ casting: 'attack', attackBonus: 6, damageDice: '1d6 + 3' });
