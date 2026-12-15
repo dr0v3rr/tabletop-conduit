@@ -12,6 +12,7 @@ import type { AbilityMod } from "./abilities-engine";
 import { moveFeatMods } from "./feats-engine";
 import { primarySpeed, type SpeedMode } from "./speed";
 import { specSkillBonus } from "./specializations";
+import type { PokemonPathMods } from "./paths";
 import { patchMoveData, moveFix } from "./move-mechanics";
 
 // poke5e status conditions that alter the Pokémon's OWN move rolls (from /reference/status-conditions).
@@ -241,7 +242,7 @@ export function pokemonMeta(pk: any) {
 }
 
 /** Pokémon type[] (its own types), used for STAB. */
-function pokemonTypes(pk: any): string[] {
+export function pokemonTypes(pk: any): string[] {
   const t = pk.type;
   return Array.isArray(t) ? t.map((x: string) => String(x).toLowerCase()) : t ? [String(t).toLowerCase()] : [];
 }
@@ -399,7 +400,7 @@ function critRangeOf(wording: string): number | undefined {
   return n >= 2 && n < 20 ? n : undefined;
 }
 
-export function moveStat(move: any, pk: any, learned?: any, edition: Poke5eEdition = "2024"): MoveStat {
+export function moveStat(move: any, pk: any, learned?: any, edition: Poke5eEdition = "2024", opts: { stabAnyMove?: boolean } = {}): MoveStat {
   move = patchMoveData(move); // overlay: deterministic re-render/damage/heal fixes for known gap moves
   const fix = moveFix(move.id); // overlay metadata (noStab / attacks / autoHit / note)
   const level = Number(pk.level) || 1;
@@ -414,7 +415,9 @@ export function moveStat(move: any, pk: any, learned?: any, edition: Poke5eEditi
   const best = bestPowerAbility(pk, customPowers ?? move.power);
   const mod = best.mod;
   const types = pokemonTypes(pk);
-  const typeMatch = types.includes(moveType.toLowerCase()); // move type == one of the Pokémon's
+  // Move type == one of the Pokémon's — or any type, when the trainer's Type Master path lets it add
+  // STAB to every damaging move (Releasing Power; healing and reduction still never take STAB).
+  const typeMatch = types.includes(moveType.toLowerCase()) || !!opts.stabAnyMove;
   const stab = typeMatch ? computeStab(pk, mod, level, edition) : 0; // this move's STAB value (0 if off-type)
 
   const dmg = move.damage;
@@ -540,6 +543,26 @@ export function moveStat(move: any, pk: any, learned?: any, edition: Poke5eEditi
   return out;
 }
 
+/** Every movement mode raised by the path's speed bonus (Ace Trainer 2018's Max Potential). */
+function withPathSpeed(speeds: SpeedMode[], pm?: PokemonPathMods): SpeedMode[] {
+  return pm?.speed ? speeds.map((s) => ({ ...s, value: s.value + pm.speed!.value })) : speeds;
+}
+
+/** Fold the path's flat attack and damage bonuses into a move (Ace Trainer, Drawing Power), with the
+ *  source in the tooltip. Damage goes on every hit of a damaging move, never on healing or reduction. */
+export function applyPathToMove(st: MoveStat, pm?: PokemonPathMods): MoveStat {
+  if (!pm) return st;
+  const out = { ...st };
+  if (out.attackBonus != null) for (const a of pm.attack) { out.attackBonus += a.value; out.attackTip = `${out.attackTip ?? ""} ${signed(a.value)} ${a.label}`.trim(); }
+  if (out.damageDice) for (const d of pm.damage) {
+    const add = (f: string) => `${f} ${d.value >= 0 ? "+" : "-"} ${Math.abs(d.value)}`;
+    out.damageDice = add(out.damageDice);
+    if (out.damageDiceNoStab) out.damageDiceNoStab = add(out.damageDiceNoStab);
+    out.damageTip = `${out.damageTip ?? ""} ${signed(d.value)} ${d.label}`.trim();
+  }
+  return out;
+}
+
 /** Normalize a Pokémon row + its moveset into a RollModel + HP + moves-as-spells. */
 export function pokemonToCharacter(
   pk: any,
@@ -550,7 +573,17 @@ export function pokemonToCharacter(
   speciesName = "", // proper-cased species name (e.g. "Ivysaur") — the no-nickname display, not the raw id
   trainerSpecCounts: Record<string, number> = {}, // owning trainer's specialization counts (per type)
   edition: Poke5eEdition = "2024", // the rules edition picked in poke5e — sets the "default" STAB
+  pathMods?: PokemonPathMods, // what the owning trainer's path (and 2018 Loyalty) does to this Pokémon
 ): { model: RollModel; hp: { current: number; max: number; temp: number; removed: number }; spellcasting: any } {
+  const pm = pathMods;
+  const sum = (xs: { value: number }[] | undefined) => (xs ?? []).reduce((a, x) => a + x.value, 0);
+  // Path ability increases (Max Potential / Tactical Mastery) and extra STAB (Type Master) change the
+  // row's own numbers, so everything downstream — modifiers, moves, STAB — reads them as stored values.
+  if (pm && (pm.abilities.length || pm.stab.length)) {
+    pk = { ...pk };
+    for (const a of pm.abilities) { const col = ABILITY_COL[a.ability.toUpperCase() as Ability]; pk[col] = (Number(pk[col]) || 10) + a.value; }
+    if (pm.stab.length) pk.stab_bonus = (Number(pk.stab_bonus) || 0) + sum(pm.stab);
+  }
   const level = Number(pk.level) || 1;
   const profBonus = profFor(level);
   const abilities = {} as RollModel["abilities"];
@@ -560,8 +593,8 @@ export function pokemonToCharacter(
   }
   const saves = {} as Record<Ability, SaveValue>;
   for (const ab of Object.keys(ABILITY_COL) as Ability[]) {
-    const proficient = !!pk[`save_${ab.toLowerCase()}`];
-    saves[ab] = { mod: abilities[ab].mod + (proficient ? profBonus : 0), proficient };
+    const proficient = !!pk[`save_${ab.toLowerCase()}`] || !!pm?.saveProf.some((x) => x.ability === ab); // Guru's Mind: WIS saves
+    saves[ab] = { mod: abilities[ab].mod + (proficient ? profBonus : 0) + sum(pm?.saveAll), proficient }; // + 2018 Loyalty
   }
   // Trainer specialization: +1 per matching-type stack, summed across this Pokémon's types, added to
   // ALL skill checks (and, through them, passive skills). Never touches saves/attacks/ability checks.
@@ -574,7 +607,10 @@ export function pokemonToCharacter(
     const rank = (Number(pk[`rank_${col}`]) || 0) > 0 ? Number(pk[`rank_${col}`]) : pk[`prof_${col}`] ? 1 : 0;
     const proficient = rank >= 1, expertise = rank >= 2;
     const bonus = expertise ? profBonus * 2 : proficient ? profBonus : 0;
-    skills[s.key] = { mod: abilities[s.ability].mod + bonus + specBonus, ability: s.ability, proficient, expertise };
+    // Path: a flat bonus to every skill check (Researcher 2018, Ranger partner), and Generalist's half
+    // proficiency on the ones it isn't proficient in.
+    const pathSkill = sum(pm?.skillAll) + (!proficient && pm?.skillUnproficient ? pm.skillUnproficient.value : 0);
+    skills[s.key] = { mod: abilities[s.ability].mod + bonus + specBonus + pathSkill, ability: s.ability, proficient, expertise };
   }
   const passive = (k: SkillKey) => 10 + skills[k].mod;
   const maxHp = Number(pk.hp_max) || 0;
@@ -590,8 +626,8 @@ export function pokemonToCharacter(
     skills,
     passives: { perception: passive("perception"), investigation: passive("investigation"), insight: passive("insight") },
     initiative: abilities.DEX.mod,
-    speed: primarySpeed(speciesSpeeds),
-    speeds: speciesSpeeds.length ? speciesSpeeds : undefined,
+    speed: primarySpeed(withPathSpeed(speciesSpeeds, pm)),
+    speeds: speciesSpeeds.length ? withPathSpeed(speciesSpeeds, pm) : undefined,
     conditional: [],
     specBonus: specBonus || undefined, // trainer specialization bonus folded into every skill (for the tooltip)
   };
@@ -604,11 +640,14 @@ export function pokemonToCharacter(
     .map((lm) => {
       const ref = moves[lm.move_id];
       if (!ref) return null;
-      const st = moveStat(ref, pk, lm, edition);
+      const st = applyPathToMove(moveStat(ref, pk, lm, edition, { stabAnyMove: !!pm?.stabAnyMove }), pm);
       const abilityMods = moveAbilityMods(ids, { casting: st.casting, type: st.type, hasDamage: !!st.damageDice, name: st.name, ppMax: st.pp?.max }, { types: ownTypes, stab: st.stab, pb: profBonus });
       // Merge in FEAT modifiers (Combo Master, Melee Master, …) — they render/apply like ability mods.
       const featMods = moveFeatMods(featNames, { casting: st.casting, name: st.name, scope: ref.attack?.scope, powerHasStr: Array.isArray(ref.power) && ref.power.includes("str"), hasDamage: !!st.damageDice }, { pb: profBonus });
       const statusMods = statusMoveMods(st.casting, !!st.damageDice, hasGuts, edition);
+      // Poké Assist (Ranger 2024): a move sharing a type with today's partner attacks with advantage.
+      const pathAdv: AbilityMod[] = pm?.moveAdvantageTypes && st.casting === "attack" && pm.moveAdvantageTypes.types.includes(String(st.type).toLowerCase())
+        ? [{ ability: pm.moveAdvantageTypes.label, cond: "always", attackAdvantage: true } as AbilityMod] : [];
       return {
         name: st.name,
         level: 0,
@@ -645,7 +684,7 @@ export function pokemonToCharacter(
         learnedId: lm.id, // learned-move row id (for PP write-back via update_move)
         moveId: lm.move_id,
         moveNotes: (lm as any).notes ?? "", // preserve on PP write-back (update_move upserts notes too)
-        abilityMods: [...abilityMods, ...featMods, ...statusMods], // ability + feat + status effects that (conditionally) modify this move's roll
+        abilityMods: [...abilityMods, ...featMods, ...statusMods, ...pathAdv], // ability + feat + status + path effects that (conditionally) modify this move's roll
         concentration: false,
         ritual: false,
       };

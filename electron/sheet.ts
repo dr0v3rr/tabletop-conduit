@@ -85,7 +85,12 @@ declare global {
       poke5eAddHeldItem(pokemonId: number, itemId: string): Promise<{ ok: boolean; heldItems?: HeldItem[]; error?: string }>;
       poke5eRemoveHeldItem(pokemonId: number, rowId: number): Promise<{ ok: boolean; heldItems?: HeldItem[]; error?: string }>;
       poke5eLongRestTeam(): Promise<{ ok: boolean; rested?: number; failed?: number; error?: string }>;
-      poke5ePokecentre(): Promise<{ ok: boolean; rested?: number; failed?: number; error?: string }>;
+      poke5ePokecentre(): Promise<{ ok: boolean; rested?: number; failed?: number; edition?: string; error?: string }>;
+      poke5eJoy(): Promise<{ ok: boolean; rested?: number; failed?: number; error?: string }>;
+      poke5eRestPokemon(kind: "long" | "centre"): Promise<{ ok: boolean; failed?: number; error?: string }>;
+      poke5eTrainerRest(): Promise<{ ok: boolean; hitDice?: boolean; resource?: number | null; error?: string }>;
+      poke5ePathSpend(n: number): Promise<{ ok: boolean; value?: number; max?: number; name?: string; error?: string }>;
+      poke5ePathChoicesSet(choices: any): Promise<{ ok: boolean; error?: string }>;
       poke5eAddTeam(speciesId: string, level: number): Promise<{ ok: boolean; error?: string }>;
       poke5eRemoveTrainer(): Promise<{ ok: boolean; readKey?: string; error?: string }>;
       poke5eRemovePokemon(pokemonId: number): Promise<{ ok: boolean; removed?: boolean; canceled?: boolean; pokemonId?: number; error?: string }>;
@@ -185,6 +190,9 @@ let poke5eTrainerKey = ""; // read key of the currently-loaded poke5e trainer (f
 let feats: { name: string; description: string }[] = []; // trainer feats / abilities (poke5e etc.)
 let charClassLine = ""; // class/level subtitle from the source, used on the printable sheet
 let passives: { ability: string; cond: any; effect: string }[] = []; // Pokémon-wide ability passives
+let pathInfo: any = null; // the owning trainer's path: resource, actions, choices, healing rules (poke5e)
+let storedScores: Record<string, number> | null = null; // a Pokémon's scores as stored on poke5e (before path increases)
+let rulesEdition: "2018" | "2024" = "2024"; // poke5e's rules edition for the Pokémon on screen
 let pokeMeta: { species: string; types: string[]; nature: string; tera: string; status: string; shiny: boolean; bond: { level: number; cur: number; max: number }; sprite?: string; exp?: number } | null = null;
 let activeRef = ""; // ref (DDB character id) of the currently-shown roster member
 const enabled = new Set<string>();
@@ -491,6 +499,10 @@ function applyCharacter(res: any, ref: string) {
   ($("rerollBtn") as HTMLButtonElement).disabled = true;
   feats = res.feats || [];
   passives = res.passives || [];
+  pathInfo = res.path || null;
+  storedScores = res.storedScores || null;
+  rulesEdition = res.rulesEdition === "2018" ? "2018" : pathInfo?.edition === "2018" ? "2018" : "2024";
+  pathPending = null;
   charClassLine = res.className || ""; // subtitle for the printable sheet (DDB sends this)
   pokeMeta = res.poke || null;
   heldItems = Array.isArray(res.heldItems) ? res.heldItems : [];
@@ -750,7 +762,9 @@ function renderPokeChips() {
   if (pokeMeta.tera) bits.push("Tera " + cap(pokeMeta.tera));
   // Status is shown (and edited) in the conditions row now — don't duplicate it in the meta line.
   if (pokeMeta.bond.level) bits.push(`Bond ${pokeMeta.bond.level}`);
-  for (const p of passives) if (p.cond !== "always" && condActive(p.cond)) bits.push(`🛡 ${p.ability}`);
+  for (const p of passives) if (p.cond !== "always" && condActive(p.cond) && !abilityDisabled(p.ability)) bits.push(`🛡 ${p.ability}`);
+  const off = loadDisabled();
+  for (const n of [...Object.keys(off.moves), ...Object.keys(off.abilities)]) bits.push(`⊘ ${n}`);
   $("meta").textContent = bits.join(" · ");
 }
 
@@ -819,6 +833,7 @@ function render() {
   renderHitDice();
   renderRestControl();
   renderFeats();
+  renderPath();
   applyFilter();
 }
 
@@ -1446,7 +1461,9 @@ async function applyHp(kind: "damage" | "heal") {
     if (activeSource === "poke5e") {
       // Pokémon type effectiveness (standard chart) vs the defender's type(s). A Pokémon has types
       // (super-effective ×2/×4, resisted ×½/×¼, immune ×0); a trainer is typeless → ×1 (no change).
-      const mult = typeMultiplier(type, pokeMeta?.types ?? []);
+      let mult = typeMultiplier(type, pokeMeta?.types ?? []);
+      // Type Master's Storing Power: one step more resistant to the chosen type (×2 → ×1, ×1 → ×½).
+      if (mult > 0 && passives.some((p) => p.ability === "Storing Power" && p.effect === `resistance to ${type}`)) mult /= 2;
       d = Math.floor(d * mult);
       const lbl = effectivenessLabel(mult);
       if (lbl) effect = ` — ${cap(type)}: ${lbl}`;
@@ -1735,13 +1752,17 @@ function renderFeats() {
   box.innerHTML = "";
   for (const f of feats) {
     const el = document.createElement("div");
-    el.className = "feat";
+    const off = abilityDisabled(f.name);
+    el.className = "feat" + (off ? " feat-off" : "");
     const head = document.createElement("div");
     head.className = "feat-head";
     const nm = document.createElement("div");
     nm.className = "feat-name";
     nm.textContent = f.name;
+    if (off) { const t = document.createElement("span"); t.className = "stag off"; t.textContent = "DISABLED"; t.title = off; nm.append(" ", t); }
     head.appendChild(nm);
+    const tog = disableToggle("abilities", f.name);
+    if (tog) head.appendChild(tog);
     const disp = makeDisplayBtn({ name: f.name, description: f.description, label: "Ability" });
     if (disp) head.appendChild(disp);
     el.appendChild(head);
@@ -2113,9 +2134,18 @@ const isPpItem = (it: any) => activeSource === "poke5e" && !!ppItemSpec(it.itemI
 async function useItem(it: any) {
   if (it.quantity <= 0) return;
   if (isPpItem(it)) { await openRestorePp(it.itemId); return; } // the picker spends the item once a move is chosen
+  // Poké Mentor: a TM can be used twice before it breaks — the first use keeps it (marked as used once).
+  const tmKey = activeSource === "poke5e" && pathInfo?.tmTwice && /^tm$/i.test(String(it.itemType || "")) && it.rowId != null ? `tmUsed:${pathInfo.trainerKey}:${it.rowId}` : "";
+  let tmFirst = false;
+  if (tmKey) { try { tmFirst = !localStorage.getItem(tmKey); if (tmFirst) localStorage.setItem(tmKey, "1"); else localStorage.removeItem(tmKey); } catch { /* fall back to breaking it */ } }
   const req = itemReq(it);
+  // Nurse: an item that heals a Pokémon adds the trainer's WIS (2024), or rolls twice, keep the higher (2018).
+  const healing = activeSource === "poke5e" && it.kind === "heal" && req ? pathInfo?.healing : null;
+  if (req && healing?.itemBonus) { req.baseDamage = `${req.baseDamage} + ${healing.itemBonus.value}`; req.key = `${req.key} +${healing.itemBonus.value} ${healing.itemBonus.label}`; }
   if (req) sendRoll(req); // Potion of Healing rolls 2d4+2 …
   else announceUse(it); // … utility consumables (Fire Resistance etc.) announce the use instead
+  if (req && healing?.rollTwice) sendRoll({ ...req, key: `${req.key} — ${healing.rollTwice}: second roll, keep the higher` });
+  if (tmFirst) { setStatus(`Used ${it.name} — Poké Mentor: it lasts one more use`); return; }
   const ok = await adjustItemQty(it, -1, /*silent*/ true);
   if (ok) setStatus(it.quantity > 0
     ? `Used ${it.name}${req ? " (rolled)" : ""} — ${it.quantity} left`
@@ -2221,6 +2251,348 @@ function slotPips(level: number): string {
   return html;
 }
 
+// ---- Disabled moves & abilities (poke5e Pokémon) ----
+// A failed save can stop a Pokémon using one of its moves for a while (Disable, Torment, Imprison,
+// Throat Chop, Cursed Body), and some effects suppress an ability (Gravity → Levitate). poke5e has
+// nowhere to store that, so it's kept on this computer per Pokémon until it's re-enabled or the
+// Pokémon takes a long rest. A disabled move can't be rolled; a disabled ability stops modifying rolls.
+type DisabledState = { moves: Record<string, string>; abilities: Record<string, string> };
+const MOVE_DISABLE_REASONS = [
+  { name: "Disable", until: "while the user holds concentration" },
+  { name: "Torment", until: "on its next turn" },
+  { name: "Cursed Body", until: "on its next turn" },
+  { name: "Throat Chop", until: "for 1d4 turns (sound-based moves)" },
+  { name: "Imprison", until: "for the duration (moves the user also knows)" },
+  { name: "Other", until: "until re-enabled" },
+];
+const ABILITY_DISABLE_REASONS = [
+  { name: "Gravity", until: "while in the area (Levitate)" },
+  { name: "Suppressed", until: "until re-enabled" },
+];
+const disabledKey = (): string => (isPoke5ePokemon() ? `disabled:pmon:${pmonId(activeRef)}` : "");
+function loadDisabled(): DisabledState {
+  const k = disabledKey();
+  const empty: DisabledState = { moves: {}, abilities: {} };
+  if (!k) return empty;
+  try { const v = JSON.parse(localStorage.getItem(k) || "null"); return v && typeof v === "object" ? { moves: v.moves || {}, abilities: v.abilities || {} } : empty; } catch { return empty; }
+}
+function saveDisabled(d: DisabledState) {
+  const k = disabledKey();
+  if (!k) return;
+  try {
+    if (!Object.keys(d.moves).length && !Object.keys(d.abilities).length) localStorage.removeItem(k);
+    else localStorage.setItem(k, JSON.stringify(d));
+  } catch { /* storage unavailable — the mark just won't survive a reload */ }
+}
+const moveDisabled = (name: string): string | null => (isPoke5ePokemon() ? loadDisabled().moves[name] ?? null : null);
+// Abilities match loosely (case/punctuation), since an ability's effects name it in Conduit's spelling
+// ("Dragon's Maw") and the abilities list in poke5e's (which may use a curly apostrophe).
+const normAbility = (n: string) => String(n || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+function abilityDisabled(name: string): string | null {
+  if (!isPoke5ePokemon()) return null;
+  const want = normAbility(name);
+  const hit = Object.entries(loadDisabled().abilities).find(([k]) => normAbility(k) === want);
+  return hit ? hit[1] : null;
+}
+
+/** Mark (reason) or clear (null) a move or ability as disabled, announce it on Roll20, and redraw. */
+function setDisabled(kind: "moves" | "abilities", name: string, reason: string | null) {
+  const d = loadDisabled();
+  if (reason) d[kind][name] = reason; else delete d[kind][name];
+  saveDisabled(d);
+  const who = tclean(model?.name || "Pokémon");
+  const what = kind === "moves" ? "move" : "ability";
+  say(reason
+    ? `&{template:default} {{name=${who}: ${tclean(name)} disabled}} {{${what === "move" ? "Can't use it" : "No effect"}=${tclean(reason)}}}`
+    : `&{template:default} {{name=${who}: ${tclean(name)} usable again}}`, model?.name);
+  setStatus(reason ? `${name} disabled — ${reason}` : `${name} re-enabled`);
+  renderSpells(); renderFeats(); renderPokeChips();
+}
+
+/** Clear every disabled move and ability on the Pokémon on screen (a long rest ends them all). */
+function clearDisabled() {
+  if (!isPoke5ePokemon()) return;
+  saveDisabled({ moves: {}, abilities: {} });
+  renderSpells(); renderFeats(); renderPokeChips();
+}
+
+/** The ⊘ toggle on a move or ability: re-enables a disabled one, else offers the reasons to pick from. */
+function disableToggle(kind: "moves" | "abilities", name: string): HTMLButtonElement | null {
+  if (!isPoke5ePokemon()) return null;
+  const off = kind === "moves" ? moveDisabled(name) : abilityDisabled(name);
+  const btn = document.createElement("button");
+  btn.className = "mini-btn disable-btn" + (off ? " on" : "");
+  btn.textContent = off ? "↺" : "⊘";
+  btn.title = off ? `Re-enable ${name}` : `Mark ${name} as disabled (e.g. it failed the save against Disable)`;
+  btn.onclick = (e) => {
+    e.stopPropagation();
+    if (off) { setDisabled(kind, name, null); return; }
+    const reasons = kind === "moves" ? MOVE_DISABLE_REASONS : ABILITY_DISABLE_REASONS;
+    openPickMenu(btn, reasons.map((r) => ({ label: `⊘ ${r.name} — ${r.until}`, run: () => setDisabled(kind, name, r.name === "Other" || r.name === "Suppressed" ? `Disabled ${r.until}` : `${r.name}, ${r.until}`) })));
+  };
+  return btn;
+}
+
+/** A small anchored menu of options (shares the Long Rest menu's look and dismissal). */
+function openPickMenu(anchor: HTMLElement, opts: { label: string; run: () => void }[]) {
+  closeLongRestMenu();
+  const menu = document.createElement("div");
+  menu.className = "rest-menu";
+  longRestMenuEl = menu;
+  for (const o of opts) {
+    const b = document.createElement("button");
+    b.className = "rest-opt";
+    b.textContent = o.label;
+    b.onclick = () => { closeLongRestMenu(); o.run(); };
+    menu.appendChild(b);
+  }
+  document.body.appendChild(menu);
+  const r = anchor.getBoundingClientRect();
+  menu.style.left = `${Math.round(Math.max(8, Math.min(r.right - menu.offsetWidth, window.innerWidth - menu.offsetWidth - 8)))}px`;
+  menu.style.top = `${Math.round(r.bottom + 4)}px`;
+  const onDoc = (ev: Event) => { if (!menu.contains(ev.target as Node)) closeLongRestMenu(); };
+  const onKey = (ev: KeyboardEvent) => { if (ev.key === "Escape") closeLongRestMenu(); };
+  setTimeout(() => { document.addEventListener("mousedown", onDoc); window.addEventListener("scroll", closeLongRestMenu, true); document.addEventListener("keydown", onKey); }, 0);
+  longRestMenuCleanup = () => { document.removeEventListener("mousedown", onDoc); window.removeEventListener("scroll", closeLongRestMenu, true); document.removeEventListener("keydown", onKey); };
+}
+
+// ---- Trainer path (poke5e) ----
+// The Path panel: the path's resource (written back to poke5e), its actions (dice, heals, spends) and the
+// choices poke5e doesn't store. Short-lived boosts it switches on (Cheerleader, Spirit, Professor …) are
+// kept per trainer on this computer and fold into the trainer's Pokémon's move rolls until ended.
+type PathBoost = { id: string; label: string; attack?: number; damage?: number; ac?: number; advantage?: boolean; doubleDice?: boolean; rollDamageTwice?: boolean; once?: boolean; onlyPokemonId?: number };
+let pathPending: { id: string } | null = null; // an action waiting for "how many" (Sabotage, Pure Heart …)
+const boostKey = () => (pathInfo?.trainerKey ? `pathBoosts:${pathInfo.trainerKey}` : "");
+function loadBoosts(): PathBoost[] {
+  const k = boostKey();
+  if (!k) return [];
+  try { const v = JSON.parse(localStorage.getItem(k) || "[]"); return Array.isArray(v) ? v : []; } catch { return []; }
+}
+function saveBoosts(b: PathBoost[]) {
+  const k = boostKey();
+  if (!k) return;
+  try { if (b.length) localStorage.setItem(k, JSON.stringify(b)); else localStorage.removeItem(k); } catch { /* the boost just won't survive a reload */ }
+}
+/** The boosts that apply to the Pokémon on screen. */
+function activeBoosts(): PathBoost[] {
+  if (!isPoke5ePokemon()) return [];
+  const pid = Number(pmonId(activeRef));
+  return loadBoosts().filter((b) => b.onlyPokemonId == null || Number(b.onlyPokemonId) === pid);
+}
+/** The boosts as move modifiers (same shape as an ability's), so they apply and show like one. */
+function boostMods(): any[] {
+  return activeBoosts().filter((b) => b.attack || b.damage || b.advantage).map((b) => ({ ability: b.label, cond: "always", attackAdd: b.attack || 0, damageAdd: b.damage || 0, attackAdvantage: !!b.advantage }));
+}
+function endBoost(id: string, quiet = false) {
+  saveBoosts(loadBoosts().filter((b) => b.id !== id));
+  if (!quiet) setStatus("Path boost ended");
+  renderPath(); renderSpells();
+}
+
+/** Roll a formula on Roll20 as a card and read its total back (null if it can't be read). */
+async function rollFormulaOnVtt(formula: string, title: string, rowLabel: string, extraRows = "", speaker = pokeRollSpeaker()): Promise<number | null> {
+  const before = new Set((await window.api.roll20Scrape().catch(() => [])).map((r: any) => r.id));
+  const inj = await say(`&{template:default} {{name=${tclean(title)}}} {{${tclean(rowLabel)}=[[${formula}]]}}${extraRows}`, speaker || undefined);
+  if (!inj?.ok) return null;
+  const sp = speaker.toLowerCase();
+  for (let i = 0; i < 12; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    const recs = await window.api.roll20Scrape().catch(() => []);
+    const fresh = recs.filter((r: any) => !before.has(r.id) && r.total != null && !Number.isNaN(Number(r.total)));
+    if (!fresh.length) continue;
+    const mine = fresh.filter((r: any) => { const c = String(r.character || "").trim().toLowerCase(); return !!sp && (c === sp || c.includes(sp) || sp.includes(c)); });
+    const pick = (mine.length ? mine : fresh)[(mine.length ? mine : fresh).length - 1];
+    const t = Number(pick.total);
+    return Number.isFinite(t) ? t : null;
+  }
+  return null;
+}
+
+/** Heal the Pokémon on screen by `n` (capped at its max), writing back and syncing its token. */
+async function healOnScreen(n: number) {
+  if (!hp || n <= 0) return;
+  commitHp(Math.max(0, hp.removed - n), hp.temp);
+  await hpChain; // let the write land before anything else rewrites the row
+}
+
+const pathCard = (title: string, rows: [string, string][]) =>
+  `&{template:default} {{name=${tclean(title)}}}` + rows.map(([k, v]) => ` {{${tclean(k)}=${tclean(v)}}}`).join("");
+const sgnN = (n: number) => (n >= 0 ? ` + ${n}` : ` - ${Math.abs(n)}`);
+
+async function runPathAction(id: string, n = 0) {
+  const a = (pathInfo?.actions || []).find((x: any) => x.id === id);
+  if (!a) return;
+  const res = pathInfo.resource;
+  const cost = a.cost === "n" ? n : Number(a.cost) || 0;
+  if (a.needsPokemon && !isPoke5ePokemon()) { setStatus(`${a.label.replace(/^\S+\s/, "")}: open the Pokémon it's for`, true); return; }
+  if (cost > 0) {
+    if (!pathInfo.writable) { setStatus("This trainer is read-only — can't spend its path resource", true); return; }
+    if (!res || res.current < cost) { setStatus(`Not enough ${res?.name || "uses"} — ${res?.current ?? 0} left`, true); return; }
+    const r = await window.api.poke5ePathSpend(cost).catch(() => ({ ok: false } as any));
+    if (!r?.ok) { setStatus(r?.error || "Couldn't spend it on poke5e", true); return; }
+    res.current = r.value;
+  }
+  pathPending = null;
+  const who = pathInfo.trainerName;
+  const spent = cost > 0 && res ? ` (${cost} ${res.name}, ${res.current} left)` : "";
+  const t = `${pathInfo.name}: ${a.label.replace(/^\S+\s/, "").replace(/…$/, "")}`;
+  const ts = pathInfo.trainerSkills || {};
+  switch (id) {
+    case "battle-die": case "skill-die":
+      say(`&{template:default} {{name=${tclean(t)}}} {{Roll=[[1d${a.die}]]}} {{Use=${tclean(a.title)}}}`, who); break;
+    case "understanding":
+      say(pathCard(t, [["Bonus", `+${a.value} to that skill check`]]), who); break;
+    case "treat": {
+      const bonus = pathInfo.healing?.itemBonus?.value || 0; // Nurse 2024: +WIS on heals from an ability
+      const total = await rollFormulaOnVtt(`${a.dice}${bonus ? sgnN(bonus) : ""}`, `${t} — ${model?.name || "Pokémon"}`, "Heals", "", who);
+      if (total != null) { await healOnScreen(total); setStatus(`Pokéchef treat — ${model?.name} heals ${total}${spent}`); }
+      else setStatus(`Pokéchef treat rolled — heal ${model?.name} by the total with the HP controls${spent}`, true);
+      break;
+    }
+    case "pure-heart":
+      await healOnScreen(cost);
+      say(pathCard(t, [[model?.name || "Pokémon", `heals ${cost} HP`], ["Pool left", String(res?.current ?? 0)]]), who);
+      setStatus(`Pure Heart — ${model?.name} heals ${cost}${spent}`); break;
+    case "joy": {
+      setStatus("Joy — healing the team…");
+      const r = await window.api.poke5eJoy().catch(() => ({ ok: false } as any));
+      if (!r?.ok) { setStatus(r?.error || "Couldn't heal the team", true); return; }
+      say(pathCard(t, [[who, `Up to six Pokémon fully healed and cured of status`]]), who);
+      await reloadCurrent(); break;
+    }
+    case "analyst": {
+      const dc = pathInfo.edition === "2018" ? "DC 12" : "vs the target's Deception";
+      say(`&{template:default} {{name=${tclean(t)}}} {{Investigation=[[1d20${sgnN(ts.investigation || 0)}]]}} {{Against=${dc}}}`, who); break;
+    }
+    case "collector-adv":
+      say(`&{template:default} {{name=${tclean(t)}}} {{Animal Handling=[[2d20kh1${sgnN(ts["animal-handling"] || 0)}]]}} {{Advantage=yes}}`, who); break;
+    case "field-medic": {
+      const total = await rollFormulaOnVtt(`1d20${sgnN(ts.medicine || 0)}`, `${t} — ${model?.name || "Pokémon"}`, "Medicine", " {{DC=12}}", who);
+      if (total == null) { setStatus("Field Medic rolled — on 12 or more, clear the status by hand", true); break; }
+      if (total >= 12 && pokeMeta?.status) { await setPoke5eStatus(null); setStatus(`Field Medic ${total} — ${model?.name}'s status cured`); }
+      else setStatus(total >= 12 ? `Field Medic ${total} — nothing to cure` : `Field Medic ${total} — failed (needs 12)`, total < 12);
+      break;
+    }
+    case "tactician-heal":
+      say(`&{template:default} {{name=${tclean(t)}}} {{Extra healing=[[${cost}d4]]}}`, who); break;
+    case "dark-advantage":
+      say(pathCard(t, [["Effect", "Advantage on this skill check, attack roll or saving throw"]]), who);
+      setAdvMode("advantage");
+      setStatus(`Dark Advantage${spent} — Roll mode set to Advantage; switch it back after the roll`);
+      renderPath(); return;
+    default:
+      if (a.boost) break; // boosts are switched on below
+      say(pathCard(t, [["Effect", a.title], ...(a.cost === "n" ? [["Spent", String(cost)] as [string, string]] : [])]), who);
+  }
+  if (a.boost) {
+    const b: PathBoost = { ...a.boost };
+    const pick = (pathPickChoice || "") as "attack" | "damage" | "ac" | "";
+    if (a.boost.choose) {
+      for (const k of ["attack", "damage", "ac"] as const) if (k !== pick) delete (b as any)[k];
+      b.label = `${a.boost.label} +${(b as any)[pick]} ${pick === "ac" ? "AC" : pick}`;
+    }
+    saveBoosts([...loadBoosts().filter((x) => x.id !== b.id), b]);
+    say(pathCard(t, [["Effect", b.label], ...(b.once ? [["Applies to", "the next damaging move"] as [string, string]] : [])]), who);
+  }
+  pathPickChoice = null;
+  // The heals and checks above report their own result; everything else just confirms what was spent.
+  if (!["treat", "pure-heart", "joy", "field-medic"].includes(id)) setStatus(`${t}${spent || " — sent to Roll20"}`);
+  renderPath(); renderSpells();
+}
+let pathPickChoice: string | null = null;
+
+function renderPath() {
+  const sec = sectionEl("path");
+  const box = $("pathBox");
+  if (!pathInfo || activeSource !== "poke5e") { sec.hidden = true; box.innerHTML = ""; return; }
+  sec.hidden = false;
+  const res = pathInfo.resource;
+  $("pathRes").textContent = `${pathInfo.name}${res ? ` · ${res.name} ${res.current}/${res.max}` : ""}`;
+  box.innerHTML = "";
+  // Active boosts, each with an ✕ to end it (they last "until your next turn" — Conduit doesn't track turns).
+  const boosts = loadBoosts();
+  if (boosts.length) {
+    const row = document.createElement("div");
+    row.className = "path-boosts";
+    for (const b of boosts) {
+      const chip = document.createElement("span");
+      chip.className = "path-boost";
+      chip.textContent = `⚡ ${b.label}${b.once ? " (next move)" : ""}`;
+      const x = document.createElement("button");
+      x.className = "path-x"; x.textContent = "✕"; x.title = "End it";
+      x.onclick = () => endBoost(b.id);
+      chip.appendChild(x);
+      row.appendChild(chip);
+    }
+    box.appendChild(row);
+  }
+  const acts = document.createElement("div");
+  acts.className = "path-acts";
+  for (const a of pathInfo.actions || []) {
+    const btn = document.createElement("button");
+    btn.className = "mini-btn path-act";
+    btn.textContent = a.label;
+    btn.title = a.title + (a.cost === "n" ? ` Spends ${res?.name || "points"}.` : a.cost ? ` Spends ${a.cost} ${res?.name || ""}.` : "");
+    const short = typeof a.cost === "number" && a.cost > 0 && (!res || res.current < a.cost);
+    if (short || (a.cost !== 0 && !pathInfo.writable) || (a.cost === "n" && (!res || res.current <= 0))) btn.disabled = true;
+    btn.onclick = () => {
+      if (a.cost === "n") { pathPending = pathPending?.id === a.id ? null : { id: a.id }; renderPath(); return; }
+      if (a.boost?.choose) {
+        openPickMenu(btn, a.boost.choose.map((k: string) => ({ label: `+${a.boost[k]} to ${k === "ac" ? "AC" : k === "attack" ? "attack rolls" : "damage"}`, run: () => { pathPickChoice = k; runPathAction(a.id); } })));
+        return;
+      }
+      runPathAction(a.id);
+    };
+    acts.appendChild(btn);
+  }
+  box.appendChild(acts);
+  if (pathPending) {
+    const a = (pathInfo.actions || []).find((x: any) => x.id === pathPending!.id);
+    const max = Math.min(res?.current ?? 0, a?.maxN ?? Infinity);
+    const row = document.createElement("div");
+    row.className = "path-n";
+    row.innerHTML = `<span>${esc(a?.label.replace(/…$/, "") || "")}: spend</span><input id="pathN" type="number" min="1" max="${max}" value="1"><span>of ${max}</span><button class="mini-btn" id="pathNGo">Spend</button>`;
+    box.appendChild(row);
+    ($("pathNGo") as HTMLElement).onclick = () => {
+      const v = Math.floor(Number(($("pathN") as HTMLInputElement).value) || 0);
+      if (v < 1 || v > max) { setStatus(`Spend 1–${max}`, true); return; }
+      runPathAction(pathPending!.id, v);
+    };
+  }
+  // Choices poke5e doesn't store — set on the trainer's own sheet.
+  if (!isPoke5ePokemon() && (pathInfo.choiceFields || []).length) {
+    const form = document.createElement("div");
+    form.className = "path-choices";
+    for (const f of pathInfo.choiceFields) {
+      const lab = document.createElement("label");
+      lab.className = "path-choice";
+      lab.innerHTML = `<span>${esc(f.label)}</span>`;
+      const cur = pathInfo.choices?.[f.key];
+      let input: HTMLInputElement | HTMLSelectElement;
+      if (!f.options.length) {
+        input = document.createElement("input");
+        input.placeholder = "feat name";
+        input.value = cur ?? "";
+      } else {
+        input = document.createElement("select");
+        const blank = f.key === "statsOnPoke5e" ? [] : [`<option value="">— choose —</option>`];
+        input.innerHTML = [...blank, ...f.options.map((o: any) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`)].join("");
+        input.value = f.key === "statsOnPoke5e" ? (cur ? "1" : "") : cur != null ? String(cur) : "";
+      }
+      input.onchange = async () => {
+        const next = { ...(pathInfo.choices || {}), [f.key]: input.value };
+        const r = await window.api.poke5ePathChoicesSet(next).catch(() => ({ ok: false } as any));
+        if (!r?.ok) { setStatus(r?.error || "Couldn't save the choice", true); return; }
+        setStatus(`${f.label} saved — applies to the trainer and every Pokémon`);
+        await reloadCurrent();
+      };
+      lab.appendChild(input);
+      form.appendChild(lab);
+    }
+    box.appendChild(form);
+  }
+}
+
 function spellTags(sp: any): string {
   let t = "";
   if (sp.fromItem) t += `<span class="stag item" title="Cast from an item — uses its charges, not your spell slots">ITEM</span>`;
@@ -2241,9 +2613,10 @@ function spellRow(sp: any): HTMLElement {
   // reads as unavailable (castSpell also hard-blocks the cast).
   const usesSlot = lvl > 0 && !sp.noSlot && spellSlots.some((s) => s.level === lvl);
   const outOfPp = !!(sp.pp && sp.pp.max > 0 && sp.pp.current <= 0);
-  const depleted = (usesSlot && (remaining[lvl] ?? 0) <= 0) || outOfPp;
-  b.className = "roll-line spell " + sp.casting + (depleted ? " depleted" : "");
-  if (depleted) b.title = outOfPp ? "No PP left" : `No level ${lvl} spell slots left`;
+  const off = moveDisabled(sp.name);
+  const depleted = (usesSlot && (remaining[lvl] ?? 0) <= 0) || outOfPp || !!off;
+  b.className = "roll-line spell " + sp.casting + (depleted ? " depleted" : "") + (off ? " move-off" : "");
+  if (depleted) b.title = off ? `Disabled — ${off}` : outOfPp ? "No PP left" : `No level ${lvl} spell slots left`;
   let right = "";
   const sd = spellDamage(sp); // full damage incl. any secondary component
   // Reflect the chosen up-cast level in the shown damage (Fireball at a 9th slot reads "14d6").
@@ -2261,7 +2634,8 @@ function spellRow(sp: any): HTMLElement {
   else if (sp.rollDie) right = `<span class="dmg"${tip(sp.rollLabel)}>roll ${esc(sp.rollDie)}</span>`; // OHKO / prose die / a move's own die
   else right = `<span class="dmg util">cast</span>`;
   const pp = sp.pp && sp.pp.max > 0 ? `<span class="pp">${sp.pp.current}/${sp.pp.max} PP</span>` : "";
-  b.innerHTML = `<span class="label">${esc(sp.name)}<span class="stags">${spellTags(sp)}${abilityBadge(sp)}</span></span><span class="atk-nums">${right}${pp}</span>`;
+  const offTag = off ? `<span class="stag off" title="${esc(off)}">DISABLED</span>` : "";
+  b.innerHTML = `<span class="label"><span class="nm">${esc(sp.name)}</span><span class="stags">${offTag}${spellTags(sp)}${abilityBadge(sp)}</span></span><span class="atk-nums">${right}${pp}</span>`;
   if (sp.customized?.length && !depleted) b.title = `Customized in poke5e: ${sp.customized.join(", ")}`;
   b.onclick = () => castSpell(sp);
   const shown = [sp.type || sp.school, sp.casting, sp.range].filter(Boolean).join(" · ");
@@ -2270,7 +2644,7 @@ function spellRow(sp: any): HTMLElement {
   const display = makeDisplayBtn({ name: sp.name, description: sp.description, meta: shown, label: pokeMeta ? "Move" : "Spell" });
   // Hover the row to read the full wording in-app (no need to push it to Roll20 to see it).
   attachTip(b, detailTipHtml({ name: sp.name, meta, description: sp.description }));
-  return rowWithActions(b, [upcastControl(sp) as any, display]);
+  return rowWithActions(b, [upcastControl(sp) as any, disableToggle("moves", sp.name), display]);
 }
 
 // --- Up-casting: cast a spell using a higher-level slot for scaled damage ---
@@ -2498,12 +2872,12 @@ function condActive(cond: any): boolean {
   return false;
 }
 function abilityModActive(m: any): boolean {
-  return condActive(m.cond);
+  return !abilityDisabled(m.ability) && condActive(m.cond);
 }
 
 // A ⚡ badge on moves an ability affects; lit when its condition currently holds.
 function abilityBadge(sp: any): string {
-  const mods: any[] = sp.abilityMods || [];
+  const mods: any[] = [...(sp.abilityMods || []), ...boostMods()];
   if (!mods.length) return "";
   const anyActive = mods.some(abilityModActive);
   const title = mods
@@ -2517,7 +2891,7 @@ function abilityBadge(sp: any): string {
 }
 
 function applyAbilityMods(sp: any): { eff: any; advantage: AdvMode | null; notes: string[] } {
-  const mods: any[] = sp.abilityMods || [];
+  const mods: any[] = [...(sp.abilityMods || []), ...boostMods()]; // + the trainer path's live boosts
   if (!mods.length) return { eff: sp, advantage: null, notes: [] };
   const active = mods.filter(abilityModActive);
   if (!active.length) return { eff: sp, advantage: null, notes: [] };
@@ -2556,6 +2930,8 @@ async function castSpell(sp: any) {
   // poke5e move PP: block at 0, otherwise consume one and save it back (with the write key).
   const tracksPp = sp.pp && sp.pp.max > 0 && sp.moveId;
   if (tracksPp && sp.pp.current <= 0) { setStatus(`${sp.name}: no PP left`, true); return; }
+  const off = moveDisabled(sp.name);
+  if (off) { setStatus(`${sp.name} is disabled (${off}) — re-enable it with ↺ to use it`, true); return; }
   // Apply any Pokémon-ability modifiers whose condition (HP% / status) currently holds.
   const { eff, advantage, notes } = applyAbilityMods(sp);
   // Up-cast: cast in a slot above the spell's own level → add the per-level increment to the damage
@@ -2571,6 +2947,14 @@ async function castSpell(sp: any) {
     }
     cast.name = `${sp.name} (${ordLvl(lvl)})`;
   }
+  // Trainer-path one-shot boosts, spent on the next damaging move: Show Me What You've Got doubles its
+  // damage dice; Directed Strike rolls its damage a second time (keep the higher).
+  const onceBoosts = cast.damageDice ? activeBoosts().filter((b) => b.once) : [];
+  if (onceBoosts.some((b) => b.doubleDice)) {
+    const dbl = (f: string) => f.replace(/(\d*)d(\d+)/g, (_m, n, d) => `${2 * (Number(n) || 1)}d${d}`);
+    cast = { ...cast, damageDice: dbl(cast.damageDice), ...(cast.damageDiceNoStab ? { damageDiceNoStab: dbl(cast.damageDiceNoStab) } : {}) };
+    if (Array.isArray(cast.damages)) cast.damages = cast.damages.map((d: any) => (d?.dice ? { ...d, dice: dbl(d.dice) } : d));
+  }
   const req = spellReq(cast);
   if (req && req.kind === "attack") req.advantage = combineAdvantage(adv, [advantage, sp.selfAdvantage]);
   // A no-dice poke5e move announcement uses the universal template (the D&D `simple` card is often
@@ -2579,6 +2963,10 @@ async function castSpell(sp: any) {
   // FIXED multi-attack moves (Bubble = 3) fan into N separate attack cards; single-hit moves stay one.
   // PP is still spent once (below). Advantage/templateStyle set above are copied into every card.
   if (req) fireRoll(req); // roll immediately — responsive
+  if (req && onceBoosts.some((b) => b.rollDamageTwice)) fireRoll({ kind: "damage", key: `${cast.name} — Directed Strike: second damage roll, keep the higher`, baseDamage: cast.damageDice, damageType: cast.damageType });
+  // Nurse 2018 (Healing Spirit): a healing move used by the trainer's Pokémon rolls twice, keep the higher.
+  if (req && cast.healDice && pathInfo?.healing?.rollTwice) fireRoll({ kind: "damage", key: `${cast.name} (heal) — Healing Spirit: second roll, keep the higher`, baseDamage: cast.healDice });
+  if (onceBoosts.length) { const used = new Set(onceBoosts.map((b) => b.id)); saveBoosts(loadBoosts().filter((b) => !used.has(b.id))); renderPath(); }
   const allNotes = [...notes, ...(sp.moveHint ? [sp.moveHint] : [])]; // ability notes + charge/recharge reminder
   // Multi-attack reminders as a PROMINENT banner (not buried in the muted status line). Multi-TARGET
   // moves always remind you can spread the hits across separate targets (true even off-type); STAB
@@ -2600,9 +2988,13 @@ async function castSpell(sp: any) {
   const mech = sp.mechanicNote ? (String(sp.mechanicNote).startsWith(sp.name) ? sp.mechanicNote : `${sp.name}: ${sp.mechanicNote}`) : null;
   const noteParts = [mech, stabNoteMsg].filter(Boolean) as string[];
   showStabNote(noteParts.length ? noteParts.join("  ·  ") : null);
-  // Negative Bond → obedience check when issuing a command (poke5e /reference/bonds).
+  // Negative Bond → obedience check when issuing a command (poke5e /rules/bonds). Under the 2018 rules
+  // it's Loyalty: Indifferent fails the move on a d20 of 10 or lower, Disloyal (the trainer rolls) on 15.
   const bond = pokeMeta?.bond?.level ?? 0;
-  if (bond <= -3) allNotes.push("⚠ Bond −3: roll a d20 — on ≤10 the Pokémon disobeys this command");
+  if (rulesEdition === "2018") {
+    if (bond <= -3) allNotes.push("⚠ Disloyal: the trainer rolls a d20 — on 15 or lower the move fails");
+    else if (bond <= -2) allNotes.push("⚠ Indifferent: roll a d20 — on 10 or lower the move fails");
+  } else if (bond <= -3) allNotes.push("⚠ Bond −3: roll a d20 — on ≤10 the Pokémon disobeys this command");
   else if (bond <= -2) allNotes.push("⚠ Bond −2: roll a d20 — on ≤10 it hesitates (this move at disadvantage)");
   if (allNotes.length) setStatus("⚡ " + allNotes.join(" · "));
   if (usesSlot) withDdbLock(() => spendSlot(lvl)); // spend the slot in the background (reconciles with DDB)
@@ -2925,13 +3317,30 @@ async function restorePokemonPp() {
 async function poke5eLongRest() {
   if (activeSource !== "poke5e") return;
   const pk = isPoke5ePokemon();
-  if (hp) commitHp(0, hp.temp); // HP → full (writes back to poke5e + syncs the Roll20 token)
+  // HP → full (writes back to poke5e + syncs the Roll20 token). Wait for that write: the rest below is
+  // another full-row write, and must start from the row the HP write left behind.
+  if (hp) { commitHp(0, hp.temp); await hpChain; }
+  let extra = "";
   if (pk) {
-    await restorePokemonPp();                          // every move's PP → max
-    if (pokeMeta?.status) await setPoke5eStatus(null);  // cure status
+    clearDisabled(); // anything that was disabling a move/ability ends too
+    if (writable) {
+      // HP, hit dice, status and every move's PP, as poke5e's long rest does.
+      const r = await window.api.poke5eRestPokemon("long").catch(() => ({ ok: false } as any));
+      if (!r?.ok) { setStatus(r?.error || "Long rest — not everything was saved to poke5e", true); await reloadCurrent(); return; }
+    } else {
+      await restorePokemonPp();
+      if (pokeMeta?.status) await setPoke5eStatus(null);
+    }
+  } else if (writable) {
+    // The trainer: hit dice back to full and the path resource refilled; path boosts end.
+    const r = await window.api.poke5eTrainerRest().catch(() => ({ ok: false } as any));
+    if (!r?.ok) setStatus(r?.error || "Long rest — hit dice / path resource not saved", true);
+    else extra = `${r.hitDice ? ", hit dice restored" : ""}${r.resource != null && pathInfo?.resource ? `, ${pathInfo.resource.name} ${r.resource}/${pathInfo.resource.max}` : ""}`;
+    saveBoosts([]);
   }
-  say(`&{template:default} {{name=Long Rest}} {{${tclean(model?.name || "Trainer")}=Full HP${pk ? ", all PP restored, status cured" : ""}}}`, model?.name);
-  setStatus(`Long rest — ${pk ? "HP, PP and status restored" : "HP restored"} ✓`);
+  say(`&{template:default} {{name=Long Rest}} {{${tclean(model?.name || "Trainer")}=Full HP${pk ? ", hit dice, all PP, status cured" : extra}}}`, model?.name);
+  setStatus(`Long rest — ${pk ? "HP, hit dice, PP and status restored" : `HP restored${extra}`} ✓`);
+  if (writable) await reloadCurrent();
 }
 function poke5eShortRest() {
   if (activeSource !== "poke5e") return;
@@ -2945,13 +3354,20 @@ async function longRestTeam() {
   setStatus("Long rest — resting the whole team…");
   const r = await window.api.poke5eLongRestTeam().catch(() => ({ ok: false } as any));
   if (!r?.ok) { setStatus(r?.error || "Couldn't long rest the team", true); return; }
-  say(`&{template:default} {{name=Long Rest}} {{${tclean(model?.name || "Trainer")}=Whole team — full HP, all PP restored, status cured}}`, model?.name);
+  // A long rest ends whatever was disabling the team's moves and abilities too.
+  for (const r of roster) {
+    const id = pmonId(r.id), at = r.id.indexOf("@");
+    if (id && (at < 0 || r.id.slice(at + 1) === poke5eTrainerKey)) { try { localStorage.removeItem(`disabled:pmon:${id}`); } catch { /* ignore */ } }
+  }
+  say(`&{template:default} {{name=Long Rest}} {{${tclean(model?.name || "Trainer")}=Whole team — full HP and hit dice, all PP restored, status cured}}`, model?.name);
   setStatus(r.failed ? `Long rest — team rested (${r.failed} write${r.failed === 1 ? "" : "s"} not saved)` : `Long rest — whole team restored ✓ (${r.rested} Pokémon)`, !!r.failed);
   await reloadCurrent(); // refresh the active sheet so its HP/PP/status reflect the rest
 }
 
-// Pokécentre: the team is healed to full HP, and nothing else — PP and status stay as they are (unlike
-// a long rest). Heals the whole team when the trainer is ours; otherwise just the Pokémon on screen.
+// Pokécentre, as poke5e has it: HP and status restored (2024); under the 2018 rules it's a full long
+// rest for the Pokémon (HP, hit dice, status and PP). Heals the whole team when the trainer is ours;
+// otherwise just the Pokémon on screen.
+const centreText = (ed: string) => (ed === "2018" ? "full HP and hit dice, all PP, status cured" : "full HP, status cured");
 async function pokecentre() {
   if (activeSource !== "poke5e") return;
   const who = tclean(model?.name || "Trainer");
@@ -2959,15 +3375,15 @@ async function pokecentre() {
     setStatus("Pokécentre — healing the team…");
     const r = await window.api.poke5ePokecentre().catch(() => ({ ok: false } as any));
     if (!r?.ok) { setStatus(r?.error || "Couldn't heal the team", true); return; }
-    say(`&{template:default} {{name=Pokécentre}} {{${who}=Whole team healed to full HP}} {{PP and status=unchanged}}`, model?.name);
-    setStatus(r.failed ? `Pokécentre — team healed (${r.failed} write${r.failed === 1 ? "" : "s"} not saved)` : `Pokécentre — team at full HP ✓ (${r.rested} Pokémon) · PP not restored`, !!r.failed);
-    await reloadCurrent(); // refresh the active sheet so its HP reflects the visit
+    say(`&{template:default} {{name=Pokécentre}} {{${who}=Whole team — ${centreText(r.edition)}}}`, model?.name);
+    setStatus(r.failed ? `Pokécentre — team healed (${r.failed} write${r.failed === 1 ? "" : "s"} not saved)` : `Pokécentre — ${r.rested} Pokémon: ${centreText(r.edition)} ✓`, !!r.failed);
+    await reloadCurrent(); // refresh the active sheet so it reflects the visit
     return;
   }
   if (!isPoke5ePokemon() || !hp) { setStatus("Pokécentre heals Pokémon — open one of this trainer's Pokémon", true); return; }
-  commitHp(0, hp.temp); // HP → full (writes back to poke5e when we can + syncs the Roll20 token)
-  say(`&{template:default} {{name=Pokécentre}} {{${who}=Healed to full HP}} {{PP and status=unchanged}}`, model?.name);
-  setStatus("Pokécentre — HP restored ✓ · PP not restored");
+  commitHp(0, hp.temp); // HP → full (syncs the Roll20 token; read-only sheets stay local)
+  say(`&{template:default} {{name=Pokécentre}} {{${who}=Healed to full HP}}`, model?.name);
+  setStatus("Pokécentre — HP restored ✓ (read-only trainer: status and PP aren't saved)");
 }
 
 // Small popover on the Long Rest button offering the rest scope (this Pokémon / this trainer vs. the
@@ -3485,6 +3901,10 @@ async function refreshPoke5eTrainers(reloadPane = false): Promise<boolean> {
     await new Promise((r) => setTimeout(r, 3000));
   }
 })();
+/** Switch the sheet's Roll mode (normal / advantage / disadvantage), as clicking its button does. */
+function setAdvMode(mode: AdvMode) {
+  $("advSeg").querySelector<HTMLElement>(`button[data-adv="${mode}"]`)?.click();
+}
 $("advSeg").querySelectorAll("button").forEach((b) => {
   b.addEventListener("click", () => {
     $("advSeg").querySelectorAll("button").forEach((x) => x.classList.remove("on"));
@@ -4128,10 +4548,16 @@ function evoStatRow(label: string, from: unknown, to: unknown): string {
   return `<div class="ew-stat"><span class="ew-k">${label}</span><span class="ew-v${changed ? " chg" : ""}">${esc(String(f))} → ${esc(String(t))}</span></div>`;
 }
 
+// A Pokémon's ability score as stored on poke5e — without any trainer-path increase the sheet shows —
+// so evolving never writes a path bonus into poke5e.
+function storedScore(ab: string): number {
+  return storedScores?.[ab] ?? model?.abilities?.[ab as Ability]?.score ?? 10;
+}
+
 function stepAsi(ab: string, dir: number, asi: number) {
   if (!evoWiz) return;
   const used = ABILITIES.reduce((s, a) => s + (evoWiz!.deltas[a] || 0), 0);
-  const cur = model?.abilities?.[ab as Ability]?.score ?? 10;
+  const cur = storedScore(ab);
   let d = evoWiz.deltas[ab] || 0;
   if (dir > 0) { if (used >= asi || cur + d >= 22) return; d++; } // poke5e caps a score at 22
   else { if (d <= 0) return; d--; }
@@ -4144,7 +4570,11 @@ function renderEvoWizard() {
   if (!body || !evoWiz) return;
   const t = evolveTargets.find((x) => x.id === evoWiz!.targetId) || evolveTargets[0];
   if (!t) return;
-  const asi = t.asi || 0;
+  // Evolution points can't buy a feat — except with the trainer's Researcher path (Evolution Expert),
+  // which lets two of them go on one; the rest are still allocated.
+  const canFeat = !!pathInfo?.evolutionExpert && (t.asi || 0) >= 2;
+  if (!canFeat) evoWiz.tookFeat = false;
+  const asi = (t.asi || 0) - (evoWiz.tookFeat ? 2 : 0); // points left to allocate
   const used = ABILITIES.reduce((s, a) => s + (evoWiz!.deltas[a] || 0), 0);
   const remaining = asi - used;
   let h = `<div class="cm-head"><div class="cm-name">Evolve ${esc(model?.name || "Pokémon")}</div></div>`;
@@ -4164,25 +4594,24 @@ function renderEvoWizard() {
     + (evoHpRoll
       ? `<div class="ew-hp-note${evoHpRoll.err ? " err" : ""}">${esc(evoHpRoll.text)}</div>`
       : `<div class="ew-hp-note">Evolving keeps current HP (${curMaxHp()}). Use Roll / +avg only if this evolution came with a level-up.</div>`);
-  if (asi > 0) {
-    h += `<div class="ew-asi"><div class="ew-asi-head"><span>Ability Score Increase <b>+${asi}</b></span><label class="ew-feat"><input type="checkbox" id="ewFeat" ${evoWiz.tookFeat ? "checked" : ""}> take a feat instead</label></div>`;
-    if (evoWiz.tookFeat) {
-      h += `<div class="ew-note">Add the feat on poke5e — Conduit will leave a reminder.</div>`;
-    } else {
+  if ((t.asi || 0) > 0) {
+    h += `<div class="ew-asi"><div class="ew-asi-head"><span>Ability Score Increase <b>+${t.asi}</b></span>${canFeat ? `<label class="ew-feat" title="Researcher — Evolution Expert"><input type="checkbox" id="ewFeat" ${evoWiz.tookFeat ? "checked" : ""}> spend 2 on a feat (Evolution Expert)</label>` : ""}</div>`;
+    if (evoWiz.tookFeat) h += `<div class="ew-note">Add the feat on poke5e — Conduit will leave a reminder.</div>`;
+    {
       h += `<div class="ew-remaining${remaining < 0 ? " over" : ""}">${remaining} point${remaining === 1 ? "" : "s"} left</div>`;
       h += `<div class="ew-alloc">` + ABILITIES.map((a) => {
-        const cur = model?.abilities?.[a]?.score ?? 10;
+        const cur = storedScore(a);
         const d = evoWiz!.deltas[a] || 0;
         return `<div class="ew-row"><span class="ew-ab">${a}</span><button class="ew-step" data-ab="${a}" data-dir="-1" ${d <= 0 ? "disabled" : ""}>−</button><span class="ew-score">${cur + d}</span><button class="ew-step" data-ab="${a}" data-dir="1" ${remaining <= 0 || cur + d >= 22 ? "disabled" : ""}>+</button>${d ? `<span class="ew-delta">+${d}</span>` : ""}</div>`;
       }).join("") + `</div>`;
     }
   }
-  const canGo = evoWiz.tookFeat || asi === 0 || remaining === 0;
+  const canGo = asi === 0 || remaining === 0;
   h += `<div class="ew-actions"><button class="mini-btn" id="ewCancel">Cancel</button><button class="mini-btn ew-go" id="ewGo" ${canGo ? "" : "disabled"}>Evolve into ${esc(t.name)}</button></div>`;
   body.innerHTML = h;
   body.querySelectorAll<HTMLElement>(".ew-tgt").forEach((b) => { b.onclick = () => { const nt = evolveTargets.find((x) => x.id === b.dataset.tid); if (nt) { evoWiz = { targetId: nt.id, deltas: EVO_ZERO(), hpMax: curMaxHp(), tookFeat: false }; evoHpRoll = null; renderEvoWizard(); } }; });
   body.querySelectorAll<HTMLElement>(".ew-step").forEach((b) => { b.onclick = () => stepAsi(b.dataset.ab!, Number(b.dataset.dir), asi); });
-  const feat = document.getElementById("ewFeat") as HTMLInputElement | null; if (feat) feat.onchange = () => { evoWiz!.tookFeat = feat.checked; renderEvoWizard(); };
+  const feat = document.getElementById("ewFeat") as HTMLInputElement | null; if (feat) feat.onchange = () => { evoWiz!.tookFeat = feat.checked; evoWiz!.deltas = EVO_ZERO(); renderEvoWizard(); };
   const hpIn = document.getElementById("ewHp") as HTMLInputElement | null; if (hpIn) hpIn.onchange = () => { evoWiz!.hpMax = Math.max(1, Math.round(Number(hpIn.value) || evoWiz!.hpMax)); };
   const roll = document.getElementById("ewRoll") as HTMLButtonElement | null;
   if (roll) roll.onclick = async () => {
@@ -4201,7 +4630,7 @@ async function submitEvolve(t: EvoTarget) {
   if (!evoWiz) return;
   const pid = pmonId(activeRef); if (!pid) return;
   const abilities: Record<string, number> = {};
-  for (const a of ABILITIES) abilities[a] = (model?.abilities?.[a]?.score ?? 10) + (evoWiz.tookFeat ? 0 : (evoWiz.deltas[a] || 0));
+  for (const a of ABILITIES) abilities[a] = storedScore(a) + (evoWiz.deltas[a] || 0);
   const r = await window.api.poke5eEvolve(Number(pid), t.id, { abilities, hpMax: evoWiz.hpMax, tookFeat: evoWiz.tookFeat }).catch(() => null);
   if (!r || r.canceled) return;
   if (!r.ok) { setStatus(r.error || "Couldn't evolve", true); return; }
@@ -4992,6 +5421,23 @@ function ballCardField(itemId: string): string {
 
 // ---- Catch modal (shared by the Pokédex "Catch…" button and inventory Poké Ball throws) ----
 let catchCtx: { species: any | null; ballItemId: string | null; level: number; adv: boolean; other: number } = { species: null, ballItemId: null, level: 5, adv: false, other: 0 };
+// Trainer-path catch options the player ticks in the catch dialog (Ranger's Capture Styler, Collector's
+// once-per-rest advantage); cleared after each throw.
+let catchStyler = false, catchGotta = false;
+
+/** What the trainer's path adds to a catch roll at this species: Catching Expert's CHA, a ticked Capture
+ *  Styler (+10), and advantage from Gotta Catch 'Em All (ticked) or Poké Assist (shares a type with the
+ *  Ranger's partner). */
+function catchPath(species: any | null): { bonus: number; adv: boolean; notes: string[] } {
+  const out = { bonus: 0, adv: false, notes: [] as string[] };
+  if (!pathInfo || activeSource !== "poke5e") return out;
+  for (const b of pathInfo.catchBonus || []) { out.bonus += b.value; out.notes.push(`${b.value >= 0 ? "+" : ""}${b.value} ${b.label}`); }
+  if (pathInfo.captureStyler && catchStyler) { out.bonus += 10; out.notes.push("+10 Capture Styler"); }
+  if (catchGotta) { out.adv = true; out.notes.push("advantage (Gotta Catch 'Em All)"); }
+  const shared = (species?.types || []).map((t: string) => t.toLowerCase()).filter((t: string) => (pathInfo.assistTypes || []).map((x: string) => x.toLowerCase()).includes(t));
+  if (shared.length) { out.adv = true; out.notes.push(`advantage (Poké Assist — ${shared.join("/")})`); }
+  return out;
+}
 const tclean = (s: any) => String(s ?? "").replace(/[{}]/g, "");
 function bagBalls(): any[] { return (inventory || []).filter((it) => String(it.itemType || "").toLowerCase() === "pokeball"); }
 function ballName(id: string | null): string { return bagBalls().find((b) => b.itemId === id)?.name || "ball"; }
@@ -5259,6 +5705,14 @@ function renderCatch() {
       const skMod = -eff.flat, skName = SKILL_NAMES[eff.skill] || cap(eff.skill);
       h += `<div class="cm-note">${esc(ballLabel)}: the GM lowers the catch DC by your <b>${esc(skName)} ${sgn(skMod)}</b> — sent to Roll20 with your throw.</div>`;
     }
+    // Trainer-path options for this throw.
+    if (!eff.auto && pathInfo && activeSource === "poke5e") {
+      const gotta = (pathInfo.actions || []).some((a: any) => a.id === "collector-adv") && (pathInfo.resource?.current ?? 0) > 0;
+      if (pathInfo.captureStyler) h += `<label class="cm-note cm-path"><input type="checkbox" id="cmStyler"${catchStyler ? " checked" : ""}> Capture Styler: +10 (you ran all the way around it)</label>`;
+      if (gotta) h += `<label class="cm-note cm-path"><input type="checkbox" id="cmGotta"${catchGotta ? " checked" : ""}> Gotta Catch 'Em All: advantage (uses your 1 per long rest)</label>`;
+      const cp = catchPath(sp);
+      if (cp.notes.length) h += `<div class="cm-note">Path: ${esc(cp.notes.join(", "))}</div>`;
+    }
     if (tooHigh) h += `<div class="cm-note" style="color:#ff7a6b">Its minimum level (${catchCtx.level}) is above your trainer level (${model!.level}) — it can't be caught yet.</div>`;
 
     if (isTeam(sp.id)) {
@@ -5293,6 +5747,8 @@ function wireTarget() {
 function wireCatchControls() {
   // Ball / advantage / level pickers removed for now — only Throw + record actions remain.
   const th = document.getElementById("cmThrow"); if (th) th.onclick = doThrow;
+  const st = document.getElementById("cmStyler") as HTMLInputElement | null; if (st) st.onchange = () => { catchStyler = st.checked; renderCatch(); };
+  const go = document.getElementById("cmGotta") as HTMLInputElement | null; if (go) go.onchange = () => { catchGotta = go.checked; renderCatch(); };
   const noRoll = document.getElementById("cmAddNoRoll"); if (noRoll) noRoll.onclick = () => { const sp = catchCtx.species; if (sp) recordCatch(sp); };
 }
 
@@ -5314,7 +5770,9 @@ function consumeBall(ball: any) {
 // (empty bag), it still rolls the check so the GM can adjudicate.
 function rollCatch(ball: any | null, speciesName?: string) {
   const title = speciesName ? `Catch — ${tclean(speciesName)}` : "Catch";
-  const ahMod = model?.skills?.["animal-handling"]?.mod ?? 0;
+  // Catching Expert's CHA (the dialog's ticked options aren't part of a bag throw).
+  const pathBonus = activeSource === "poke5e" ? (pathInfo?.catchBonus || []).reduce((n: number, b: any) => n + b.value, 0) : 0;
+  const ahMod = (model?.skills?.["animal-handling"]?.mod ?? 0) + pathBonus;
   const die = adv === "advantage" ? "2d20kh1" : adv === "disadvantage" ? "2d20kl1" : "1d20";
   const modStr = ahMod ? (ahMod >= 0 ? ` + ${ahMod}` : ` - ${Math.abs(ahMod)}`) : "";
   const advField = adv === "advantage" ? ` {{Advantage=yes}}` : adv === "disadvantage" ? ` {{Disadvantage=yes}}` : ``;
@@ -5339,6 +5797,12 @@ function rollCatch(ball: any | null, speciesName?: string) {
 // Inventory Poké Ball "Throw": roll with THIS specific ball. Pokédex "Catch…": roll at a species,
 // using the first ball in the bag (if any) — same dice as the inventory throw, no multi-field card.
 function throwBallFromBag(it: any) { rollCatch(it); }
+/** Spend Gotta Catch 'Em All's one use (ticked for a throw) on poke5e. */
+async function spendCatchGotta() {
+  const r = await window.api.poke5ePathSpend(1).catch(() => ({ ok: false } as any));
+  if (r?.ok && pathInfo?.resource) { pathInfo.resource.current = r.value; renderPath(); }
+  else setStatus(r?.error || "Couldn't spend Gotta Catch 'Em All on poke5e", true);
+}
 function catchSpeciesRoll(p: any) { rollCatch(bagBalls()[0] ?? null, p?.name); }
 
 function doThrow() {
@@ -5359,13 +5823,17 @@ function doThrow() {
   // target HP; they adjudicate the result and you then record the catch. The ball's name is posted so
   // the GM knows which reduction to apply.
   const ahMod = model?.skills?.["animal-handling"]?.mod ?? 0;
-  const total = ahMod + (catchCtx.other || 0);
-  const die = catchCtx.adv ? "2d20kh1" : "1d20";
+  const cp = catchPath(sp);
+  if (catchGotta) void spendCatchGotta();
+  catchStyler = false; catchGotta = false;
+  const total = ahMod + (catchCtx.other || 0) + cp.bonus;
+  const useAdv = catchCtx.adv || cp.adv;
+  const die = useAdv ? "2d20kh1" : "1d20";
   const modStr = total ? (total >= 0 ? ` + ${total}` : ` - ${Math.abs(total)}`) : "";
   // Skill balls (Safari/Friend/Sport) carry a sheet-derived DC reduction the GM can't compute — post
   // it so they can apply it to their hidden DC. Other balls the GM already knows, so only their name goes.
   const ballField = ballCardField(ball.itemId);
-  const card = `&{template:default} {{name=Catch — ${tclean(sp.name)}}} {{Ball=${tclean(ball.name)}}}${ballField} {{Animal Handling=[[${die}${modStr}]]}}` + (catchCtx.adv ? ` {{Advantage=yes}}` : "");
+  const card = `&{template:default} {{name=Catch — ${tclean(sp.name)}}} {{Ball=${tclean(ball.name)}}}${ballField} {{Animal Handling=[[${die}${modStr}]]}}` + (useAdv ? ` {{Advantage=yes}}` : "") + (cp.notes.length ? ` {{Path=${tclean(cp.notes.join(", "))}}}` : "");
   say(card, model?.name);
   if (res) {
     const rec = (activeSource === "poke5e" && writable) ? "Add to poke5e" : "Mark caught";

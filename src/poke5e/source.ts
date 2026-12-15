@@ -7,6 +7,8 @@
 // drive it. (Pokémon team members & their moves are a later phase — this covers the trainer.)
 
 import type { Ability, RollModel, SkillKey, SaveValue, SkillValue } from "../engine/types";
+import { SPEC_TYPES, specializationFor, specializationText, trainerSpecSpeeds } from "./specializations";
+import { pathFeatureEntries, trainerPathMods, type PathChoices } from "./paths";
 
 // poke5e's API endpoint. The site moved from the raw Supabase host
 // (logncbjjfmnvbfrjdxmg.supabase.co) to the custom domain api.poke5e.app — both proxy the same
@@ -420,58 +422,20 @@ export async function fetchTrainerFeats(readKey: string): Promise<{ name: string
 }
 
 // A poke5e specialization is stored on the trainer row as a per-type count (`special_<type>`),
-// stackable. This maps the Pokémon type → the specialization's trainer-facing name + its personal
-// benefit (the "+1 to that type's Pokémon skill checks" rider is implicit for every one).
-const SPECIALIZATIONS: Record<string, { name: string; benefit: string }> = {
-  normal: { name: "Poké Fan", benefit: "+1 CHA" },
-  fighting: { name: "Black Belt", benefit: "Athletics proficiency (or expertise)" },
-  flying: { name: "Bird Keeper", benefit: "Perception proficiency (or expertise)" },
-  poison: { name: "Punk", benefit: "Sleight of Hand proficiency (or expertise)" },
-  ground: { name: "Camper", benefit: "Survival proficiency (or expertise)" },
-  rock: { name: "Hiker", benefit: "+1 CON" },
-  bug: { name: "Bug Maniac", benefit: "Nature proficiency (or expertise)" },
-  ghost: { name: "Mystic", benefit: "Religion proficiency (or expertise)" },
-  steel: { name: "Worker", benefit: "+1 STR" },
-  fire: { name: "Kindler", benefit: "Intimidation proficiency (or expertise)" },
-  water: { name: "Swimmer", benefit: "+1 DEX" },
-  grass: { name: "Gardener", benefit: "Medicine proficiency (or expertise)" },
-  electric: { name: "Engineer", benefit: "+1 INT" },
-  psychic: { name: "Psychic", benefit: "Arcana proficiency (or expertise)" },
-  ice: { name: "Skier", benefit: "Acrobatics proficiency (or expertise)" },
-  dragon: { name: "Dragon Tamer", benefit: "+1 WIS" },
-  dark: { name: "Delinquent", benefit: "Stealth proficiency (or expertise)" },
-  fairy: { name: "Actor", benefit: "Performance proficiency (or expertise)" },
-};
-
-const cap = (s: string) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
+// stackable. Its name and trainer-side benefit differ between the 2018 and 2024 rules (see
+// specializations.ts); every one adds the "+1 per stack to that type's Pokémon skill checks" rider.
 
 /** Read a trainer's PATH and SPECIALIZATION(S) off the raw get_trainer row, as name+description
  *  entries (same shape as feats) so the sheet can list them alongside feats. Path rank features
  *  (Mind/Body/Spirit …) appear only once poke5e fills them in as they unlock. */
-export function trainerExtras(row: any): { name: string; description: string }[] {
-  const out: { name: string; description: string }[] = [];
-  const pathName = (row.path_name || "").trim();
-  if (pathName) {
-    const ranks: string[] = [];
-    for (let i = 1; i <= 4; i++) {
-      const rn = (row[`path_rank_${i}_name`] || "").trim();
-      const rd = (row[`path_rank_${i}_desc`] || "").trim();
-      if (rn || rd) ranks.push(rn && rd ? `${rn}: ${rd}` : rn || rd);
-    }
-    const resource = Number(row.path_resource) || 0;
-    const desc = ranks.length
-      ? ranks.join("  •  ")
-      : "Rank features (Mind / Body / Spirit …) unlock as you level." + (resource ? ` Path resource: ${resource}.` : "");
-    out.push({ name: `Path — ${pathName}`, description: desc });
-  }
-  for (const [type, spec] of Object.entries(SPECIALIZATIONS)) {
-    const count = Number(row[`special_${type}`]) || 0;
-    if (count > 0) {
+export function trainerExtras(row: any, edition: "2018" | "2024" = "2024", choices: PathChoices = {}): { name: string; description: string }[] {
+  const out: { name: string; description: string }[] = pathFeatureEntries(row, edition, choices);
+  for (const type of SPEC_TYPES) {
+    const count = Math.min(5, Number(row[`special_${type}`]) || 0);
+    const spec = specializationFor(type, edition);
+    if (count > 0 && spec) {
       const stack = count > 1 ? ` ×${count}` : "";
-      out.push({
-        name: `Specialisation — ${spec.name}${stack}`,
-        description: `${spec.benefit}. +${count} to all skill checks made by your ${cap(type)}-type Pokémon.`,
-      });
+      out.push({ name: `Specialisation — ${spec.name}${stack}`, description: specializationText(type, edition, count) });
     }
   }
   return out;
@@ -642,8 +606,17 @@ function flag(row: any, ...names: string[]): boolean {
   return false;
 }
 
+/** The trainer's movement modes: the Ranger path's (faster walk, climb and swim) merged with a 2018
+ *  Swimmer specialization's swim speed — the faster of each mode wins. */
+function trainerSpeeds(path: { type: string; value: number }[] | null, spec: { type: string; value: number }[] | undefined) {
+  if (!path) return spec;
+  if (!spec) return path;
+  const walk = path.find((m) => m.type === "walking")?.value ?? 0;
+  return path.map((m) => (m.type === "swimming" ? { ...m, value: Math.max(m.value, walk) } : m)); // Swimmer: swim = walk
+}
+
 /** Normalize a trainer row into a RollModel + HP for the sheet/roll pipeline. */
-export function trainerToRollModel(row: any): { model: RollModel; hp: { current: number; max: number; temp: number; removed: number } } {
+export function trainerToRollModel(row: any, edition: "2018" | "2024" = "2024", choices: PathChoices = {}): { model: RollModel; hp: { current: number; max: number; temp: number; removed: number } } {
   const level = Number(row.level) || 1;
   const profBonus = profFor(level);
 
@@ -659,14 +632,18 @@ export function trainerToRollModel(row: any): { model: RollModel; hp: { current:
     saves[ab] = { mod: abilities[ab].mod + (proficient ? profBonus : 0), proficient };
   }
 
+  const pathMods = trainerPathMods(row, edition, choices);
   const skills = {} as Record<SkillKey, SkillValue>;
   for (const s of SKILLS) {
     // poke5e stores a proficiency RANK (0 none / 1 proficient / 2 expertise) alongside the prof_* bool.
     // Prefer the rank so expertise (e.g. from a stacked/type specialization) doubles the bonus.
-    const rank = Number(row[`rank_${s.key.replace(/-/g, "_")}`]) || 0;
+    // A path's proficiency (Nurse → Medicine, Collector → Animal Handling expertise …) raises the rank to
+    // at least what it grants — poke5e doesn't add it, and this is safe if the player already did.
+    const floor = Math.max(0, ...pathMods.skillFloor.filter((f) => f.skill === s.key).map((f) => f.rank));
+    const rank = Math.max(Number(row[`rank_${s.key.replace(/-/g, "_")}`]) || 0, floor);
     const proficient = rank >= 1 || flag(row, `prof_${s.key.replace(/-/g, "_")}`, `prof_${s.key.replace(/-/g, "")}`);
     const expertise = rank >= 2;
-    const bonus = expertise ? profBonus * 2 : proficient ? profBonus : 0;
+    const bonus = expertise ? profBonus * 2 : proficient ? profBonus : (pathMods.skillUnproficient?.value ?? 0); // Generalist
     skills[s.key] = { mod: abilities[s.ability].mod + bonus, ability: s.ability, proficient, expertise };
   }
 
@@ -683,7 +660,8 @@ export function trainerToRollModel(row: any): { model: RollModel; hp: { current:
     skills,
     passives: { perception: passive("perception"), investigation: passive("investigation"), insight: passive("insight") },
     initiative: abilities.DEX.mod,
-    speed: Number(row.speed) || 30,
+    speed: pathMods.speeds?.[0]?.value ?? (Number(row.speed) || 30),
+    speeds: trainerSpeeds(pathMods.speeds, trainerSpecSpeeds(row, Number(row.speed) || 30, edition)), // Ranger; 2018 Swimmer
     conditional: [],
   };
 

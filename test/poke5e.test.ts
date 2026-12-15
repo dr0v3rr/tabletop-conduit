@@ -93,16 +93,40 @@ describe('poke5e trainerExtras (Path + Specialisation)', () => {
     expect(out[0]!.name).toBe('Path — Guru');
     const spec = out.find((e) => e.name.startsWith('Specialisation'))!;
     expect(spec.name).toBe('Specialisation — Dragon Tamer');
-    expect(spec.description).toContain('+1 WIS');
-    expect(spec.description).toContain('+1 to all skill checks made by your Dragon-type Pokémon');
+    expect(spec.description).toContain('Increase your WIS by 1, to a maximum of 20.');
+    expect(spec.description).toContain('Add a +1 bonus to all skill checks made by any of your Dragon-type Pokémon.');
   });
-  it('shows stack count and populated path rank features', () => {
-    const row = { path_name: 'Guru', special_psychic: 2, path_rank_1_name: 'Mind', path_rank_1_desc: 'WIS-save aura.' };
+  it('shows the stack count, and a custom path\'s own text from poke5e', () => {
+    const row = { level: 6, path_name: 'Bird Whisperer', special_psychic: 2, path_rank_1_name: '', path_rank_1_desc: 'Talks to birds.', path_rank_2_name: 'Flock', path_rank_2_desc: 'Calls a flock.' };
     const out = trainerExtras(row);
-    expect(out[0]!.description).toContain('Mind: WIS-save aura.');
+    expect(out[0]).toEqual({ name: 'Path — Bird Whisperer', description: 'Talks to birds.' });
+    expect(out[1]).toEqual({ name: 'Bird Whisperer — Flock', description: 'Calls a flock.' });
     const spec = out.find((e) => e.name.includes('Psychic'))!;
     expect(spec.name).toBe('Specialisation — Psychic ×2');
-    expect(spec.description).toContain('+2 to all skill checks');
+    expect(spec.description).toContain('Add a +2 bonus to all skill checks');
+  });
+  it('shows a standard path\'s real features up to the trainer\'s level, with its resource', () => {
+    const out = trainerExtras({ level: 9, path_name: 'Guru', wisdom: 14 }, '2024').map((e) => e.name);
+    expect(out).toEqual(['Path — Guru', 'Guru — Mind', 'Guru — Body']);
+    const grunt = trainerExtras({ level: 5, path_name: 'Grunt', path_resource: 3 }, '2024');
+    expect(grunt[0]!.description).toContain('Shadow Points: 3/5.');
+    expect(grunt[0]!.description).not.toContain('Mind / Body / Spirit');
+  });
+  it('names and describes specializations by the rules edition', () => {
+    const row = { special_poison: 1, special_water: 1 };
+    const y24 = trainerExtras(row, '2024').map((e) => e.name);
+    expect(y24).toEqual(['Specialisation — Punk', 'Specialisation — Swimmer']);
+    const y18 = trainerExtras(row, '2018');
+    expect(y18.map((e) => e.name)).toEqual(['Specialisation — Alchemist', 'Specialisation — Swimmer']);
+    expect(y18[0]!.description).toContain('proficiency in Medicine or Deception');
+    expect(y18[1]!.description).toContain('swim speed equal to your movement speed');
+    expect(trainerExtras({ special_psychic: 1 }, '2018')[0]!.description).toContain('Telepathy spell once per day');
+  });
+  it('gives a 2018 Swimmer a swim speed equal to their walking speed (not under 2024)', () => {
+    const row = { name: 'Misty', level: 3, speed: 30, special_water: 1 };
+    expect(trainerToRollModel(row, '2018').model.speeds).toEqual([{ type: 'walking', value: 30 }, { type: 'swimming', value: 30 }]);
+    expect(trainerToRollModel(row, '2024').model.speeds).toBeUndefined();
+    expect(trainerToRollModel({ ...row, special_water: 0 }, '2018').model.speeds).toBeUndefined();
   });
   it('is empty when the trainer has no path or specialization', () => {
     expect(trainerExtras({ path_name: '' })).toEqual([]);

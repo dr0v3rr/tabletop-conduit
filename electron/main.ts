@@ -22,7 +22,8 @@ import type { DexEntry } from "../src/poke5e/pokedex.js";
 import { isNewer } from "../src/update/version.js";
 import electronUpdater from "electron-updater";
 const { autoUpdater } = electronUpdater;
-import { fetchPokemon, fetchMoveset, movesMap, pokemonToCharacter, resolveAbilities, fetchPokemonFeats, pokemonMeta, type Poke5eEdition } from "../src/poke5e/pokemon.js";
+import { fetchPokemon, fetchMoveset, movesMap, pokemonToCharacter, resolveAbilities, fetchPokemonFeats, pokemonMeta, pokemonTypes, type Poke5eEdition } from "../src/poke5e/pokemon.js";
+import { activeFeatures, pathResource, restedResource, pokemonPathMods, trainerPathMods, pathHealing, pathActions, pathChoiceFields, tmUsesTwice, pathDef, type PathChoices, type PokemonPathMods } from "../src/poke5e/paths.js";
 import { ppItemSpec, ppItemEffect, restoredPp } from "../src/poke5e/pp-items.js";
 import { specCounts } from "../src/poke5e/specializations.js";
 import { abilityIds, passiveAbilityEffects } from "../src/poke5e/abilities-engine.js";
@@ -74,6 +75,10 @@ const pokeHidden = new Set<string>();
 // still honoured and auto-clear. Keyed by pokemon id.
 const evoAsi = new Map<string, { toSpecies: string; asi: number; target?: number; feat?: boolean }>();
 
+// Trainer-path choices poke5e doesn't store (Researcher's WIS/INT, Max Potential, today's Ranger
+// partner …), kept on this computer per trainer read key.
+const pathChoices = new Map<string, PathChoices>();
+
 async function loadStore() {
   try {
     const data = JSON.parse(await readFile(storePath(), "utf8"));
@@ -87,6 +92,7 @@ async function loadStore() {
     if (typeof data.lastRoll20Url === "string" && isRestorableRoll20(data.lastRoll20Url)) lastRoll20Url = data.lastRoll20Url;
     if (data.winBounds && ["x", "y", "width", "height"].every((k) => typeof data.winBounds[k] === "number")) winBounds = data.winBounds;
     for (const id of data.pokeHidden ?? []) pokeHidden.add(String(id));
+    for (const [k, v] of Object.entries(data.pathChoices ?? {})) if (v && typeof v === "object") pathChoices.set(k, v as PathChoices);
     for (const [id, v] of Object.entries(data.evoAsi ?? {})) {
       if (v && typeof v === "object" && (v as any).toSpecies) evoAsi.set(String(id), v as any);
     }
@@ -115,7 +121,7 @@ function saveStoreSoon() {
   saveTimer = setTimeout(async () => {
     saveTimer = null;
     try {
-      await writeFile(storePath(), JSON.stringify({ records: [...sessionLog.values()], actions: actionLog, campaigns: Object.fromEntries(campaignNames), poke5e: detectedPoke5e, pokedex: Object.fromEntries(pokedexCollection), updateSkip, lastRoll20Url, winBounds, pokeHidden: [...pokeHidden], evoAsi: Object.fromEntries(evoAsi) }), "utf8");
+      await writeFile(storePath(), JSON.stringify({ records: [...sessionLog.values()], actions: actionLog, campaigns: Object.fromEntries(campaignNames), poke5e: detectedPoke5e, pokedex: Object.fromEntries(pokedexCollection), updateSkip, lastRoll20Url, winBounds, pokeHidden: [...pokeHidden], evoAsi: Object.fromEntries(evoAsi), pathChoices: Object.fromEntries(pathChoices) }), "utf8");
     } catch {
       /* best-effort */
     }
@@ -952,6 +958,115 @@ async function poke5eEditions(): Promise<{ rules: Poke5eEdition; moves: Poke5eEd
   return poke5eEditionsSeen;
 }
 
+/** A Features entry on a Pokémon listing what its trainer's path does to it (and what it can't apply). */
+function pokemonPathSummary(pathName: string, m: PokemonPathMods): { name: string; description: string } | null {
+  const sg = (n: number) => (n >= 0 ? `+${n}` : `${n}`);
+  const bits = [
+    ...m.attack.map((x) => `${sg(x.value)} to attack rolls (${x.label})`),
+    ...m.damage.map((x) => `${sg(x.value)} to damage (${x.label})`),
+    ...m.stab.map((x) => `${sg(x.value)} STAB (${x.label})`),
+    ...(m.stabAnyMove ? [`STAB on any damaging move (${m.stabAnyMove})`] : []),
+    ...m.skillAll.map((x) => `${sg(x.value)} to skill checks (${x.label})`),
+    ...(m.skillUnproficient ? [`${sg(m.skillUnproficient.value)} to skills it isn't proficient in (${m.skillUnproficient.label})`] : []),
+    ...m.saveAll.map((x) => `${sg(x.value)} to saving throws (${x.label})`),
+    ...m.saveProf.map((x) => `proficient in ${x.ability} saves (${x.label})`),
+    ...m.abilities.map((x) => `${sg(x.value)} ${x.ability.toUpperCase()} (${x.label})`),
+    ...(m.speed ? [`${sg(m.speed.value)} ft speed (${m.speed.label})`] : []),
+    ...m.resist.map((x) => `resists ${x.type} (${x.label})`),
+    ...(m.moveAdvantageTypes ? [`advantage on ${m.moveAdvantageTypes.types.join("/")} moves (${m.moveAdvantageTypes.label})`] : []),
+    ...m.feats.map((x) => `has the ${x} feat today (Skill Switch)`),
+  ];
+  if (!bits.length && !m.notes.length) return null;
+  const head = pathName ? `Trainer path — ${pathName}` : "Trainer";
+  return { name: head, description: [bits.length ? `Applied: ${bits.join("; ")}.` : "", ...m.notes].filter(Boolean).join(" ") };
+}
+
+/** The Path panel's data for the loaded trainer: resource, actions, choices and healing rules. */
+function pathPanel(edition: Poke5eEdition) {
+  const row = poke5eCtx?.trainerRow;
+  if (!row || !pathDef(row.path_name, edition)) return null;
+  const choices = pathChoices.get(poke5eCtx!.readKey) ?? {};
+  const team = [...poke5eCtx!.team.values()].map((p: any) => ({ id: Number(p.id), name: (p.nickname && String(p.nickname).trim()) || String(p.species || "Pokémon") }));
+  return {
+    name: pathDef(row.path_name, edition)!.name,
+    edition,
+    resource: pathResource(row, edition),
+    actions: pathActions(row, edition, choices),
+    choiceFields: pathChoiceFields(row, edition, choices, team),
+    choices,
+    healing: pathHealing(row, edition, choices),
+    tmTwice: tmUsesTwice(row, edition, choices),
+    catchBonus: trainerPathMods(row, edition, choices).catchBonus,
+    // Ranger 2024: Capture Styler's +10, and Poké Assist's advantage on Pokémon sharing a type with the partner.
+    captureStyler: edition === "2024" && activeFeatures(row, edition, choices).has("Ranger|5"),
+    evolutionExpert: activeFeatures(row, edition, choices).has("Researcher|9"), // 2 evolution points may buy a feat
+    assistTypes: edition === "2024" && activeFeatures(row, edition, choices).has("Ranger|15") && choices.partnerPokemonId != null
+      ? pokemonTypes(poke5eCtx!.team.get(Number(choices.partnerPokemonId)) ?? {}) : [],
+    trainerKey: poke5eCtx!.readKey,
+    writable: !!poke5eCtx!.writeKey,
+    // The trainer's own checks a path action rolls (Analyst, Gotta Catch 'Em All, Field Medic), so they
+    // roll right from a Pokémon's sheet too.
+    trainerName: row.name || "Trainer",
+    trainerSkills: (({ skills }) => ({ investigation: skills.investigation.mod, "animal-handling": skills["animal-handling"].mod, medicine: skills.medicine.mod }))(trainerToRollModel(row, edition, choices).model),
+  };
+}
+
+/** Write the path resource count back to poke5e (full-row update_trainer overriding _path_resource). */
+async function setPathResource(value: number): Promise<{ ok: boolean; value?: number; error?: string }> {
+  if (!poke5eCtx?.writeKey || !poke5eCtx.trainerRow) return { ok: false, error: "This trainer is read-only (no write key)" };
+  const v = Math.max(0, Math.round(value));
+  try {
+    const ok = await levelUpTrainerRow(poke5eCtx.writeKey, poke5eCtx.trainerRow, { _path_resource: v });
+    if (!ok) return { ok: false, error: "poke5e rejected the write (check your write key)" };
+    poke5eCtx.trainerRow.path_resource = v;
+    schedulePoke5ePaneRefresh();
+    return { ok: true, value: v };
+  } catch (err) {
+    return { ok: false, error: "Couldn't reach poke5e: " + String(err) };
+  }
+}
+// Spend (positive) or give back (negative) uses of the path resource; refuses to go below zero.
+ipcMain.handle("poke5e-path-spend", async (_e, n: number) => {
+  const { rules } = await poke5eEditions();
+  const res = poke5eCtx?.trainerRow ? pathResource(poke5eCtx.trainerRow, rules) : null;
+  if (!res) return { ok: false, error: "This trainer's path has no resource to spend yet" };
+  const next = res.current - Math.round(Number(n) || 0);
+  if (next < 0) return { ok: false, error: `Not enough ${res.name} — ${res.current} left` };
+  const r = await setPathResource(Math.min(next, Math.max(res.max, res.current)));
+  return r.ok ? { ...r, max: res.max, name: res.name } : r;
+});
+// The rest of a trainer's long rest, after HP: hit dice back to full and the path resource refilled
+// (poke5e's TrainerResting.Long — RestoreHitDice + RestorePathResource), in one update_trainer write.
+ipcMain.handle("poke5e-trainer-rest", async () => {
+  if (!poke5eCtx?.writeKey || !poke5eCtx.trainerRow) return { ok: false, error: "This trainer is read-only (no write key)" };
+  const row = poke5eCtx.trainerRow;
+  const { rules } = await poke5eEditions();
+  const overrides: Record<string, unknown> = {};
+  const hdMax = Number(row.hit_dice_max) || 0;
+  if (hdMax && (Number(row.hit_dice_cur) || 0) < hdMax) overrides._hit_dice_cur = hdMax;
+  const res = restedResource(row, rules);
+  if (res != null && res !== Number(row.path_resource)) overrides._path_resource = res;
+  if (!Object.keys(overrides).length) return { ok: true, hitDice: false, resource: res };
+  try {
+    const ok = await levelUpTrainerRow(poke5eCtx.writeKey, row, overrides);
+    if (!ok) return { ok: false, error: "poke5e rejected the write (check your write key)" };
+    if (overrides._hit_dice_cur != null) row.hit_dice_cur = overrides._hit_dice_cur;
+    if (overrides._path_resource != null) row.path_resource = overrides._path_resource;
+    schedulePoke5ePaneRefresh();
+    return { ok: true, hitDice: overrides._hit_dice_cur != null, resource: res };
+  } catch (err) {
+    return { ok: false, error: "Couldn't reach poke5e: " + String(err) };
+  }
+});
+ipcMain.handle("poke5e-path-choices-set", (_e, choices: PathChoices) => {
+  if (!poke5eCtx?.readKey) return { ok: false, error: "Load your trainer first" };
+  const clean: PathChoices = {};
+  for (const [k, v] of Object.entries(choices || {})) if (v !== "" && v != null) (clean as any)[k] = k === "partnerPokemonId" ? Number(v) : k === "statsOnPoke5e" ? !!v : v;
+  pathChoices.set(poke5eCtx.readKey, clean);
+  saveStoreSoon();
+  return { ok: true };
+});
+
 /** Load one of the trainer's Pokémon (from the cached team) with its moves as rollable "spells". */
 ipcMain.handle("load-poke5e-pokemon", async (_e, pokemonId: number) => {
   if (!poke5eCtx) return { ok: false, error: "Load your trainer first" };
@@ -966,19 +1081,27 @@ ipcMain.handle("load-poke5e-pokemon", async (_e, pokemonId: number) => {
       fetchPokemonFeats(Number(pokemonId)),
       fetchHeldItems(Number(pokemonId)).catch(() => []),
     ]);
-    const featNames = (Array.isArray(pfeats) ? pfeats : []).map((f: any) => f.name).filter(Boolean);
+    // The trainer's path: what it does to this Pokémon (Ace Trainer's +1, Type Master's STAB …).
+    const choices = pathChoices.get(poke5eCtx.readKey) ?? {};
+    const partner = choices.partnerPokemonId != null ? poke5eCtx.team.get(Number(choices.partnerPokemonId)) : null;
+    const pathMods = poke5eCtx.trainerRow
+      ? pokemonPathMods(poke5eCtx.trainerRow, editions.rules, choices, { id: Number(pk.id), types: pokemonTypes(pk), bondLevel: Number(pk.bond_level) || 0, level: Number(pk.level) || 1 }, partner ? pokemonTypes(partner) : [])
+      : undefined;
+    const featNames = [...(Array.isArray(pfeats) ? pfeats : []).map((f: any) => f.name).filter(Boolean), ...(pathMods?.feats ?? [])];
     // Speed + evolution live on the SPECIES (pokemon.json), not the pokémon row — look them up.
     const dex = await ensurePokedex().catch(() => [] as DexEntry[]);
     const speciesEntry = dex.find((e) => e.id === String(pk.species));
-    const { model, hp, spellcasting } = pokemonToCharacter(pk, moveset, moves, featNames, speciesEntry?.speedModes ?? [], speciesEntry?.name ?? "", specCounts(poke5eCtx.trainerRow), editions.rules);
+    const { model, hp, spellcasting } = pokemonToCharacter(pk, moveset, moves, featNames, speciesEntry?.speedModes ?? [], speciesEntry?.name ?? "", specCounts(poke5eCtx.trainerRow), editions.rules, pathMods);
     // 2018 rules: one initiative roll covers the trainer and their Pokémon, using the TRAINER's bonus
     // (/rules/combat). 2024: each Pokémon rolls its own, with its own bonus (its DEX — the default).
-    if (editions.rules === "2018" && poke5eCtx.trainerRow) model.initiative = trainerToRollModel(poke5eCtx.trainerRow).model.initiative;
+    if (editions.rules === "2018" && poke5eCtx.trainerRow) model.initiative = trainerToRollModel(poke5eCtx.trainerRow, editions.rules, choices).model.initiative;
     current = { data: {} as CharacterData, name: model.name, id: `pmon:${pokemonId}`, model };
     // A Pokémon's "feats" section = its passive abilities (Blaze, …) plus any Pokémon feats.
-    const feats = [...abilities, ...pfeats];
-    // Pokémon-wide passives (resist/immunity/AC/form/…) surfaced as live, condition-lit reminders.
-    const passives = passiveAbilityEffects(abilityIds(pk));
+    const pathEntry = pathMods && poke5eCtx.trainerRow ? pokemonPathSummary(poke5eCtx.trainerRow.path_name, pathMods) : null;
+    const feats = [...abilities, ...pfeats, ...(pathEntry ? [pathEntry] : [])];
+    // Pokémon-wide passives (resist/immunity/AC/form/…) surfaced as live, condition-lit reminders,
+    // plus the type its trainer's Type Master path makes it resist.
+    const passives = [...passiveAbilityEffects(abilityIds(pk)), ...(pathMods?.resist ?? []).map((r) => ({ ability: r.label, cond: "always", effect: `resistance to ${r.type}` }))];
     // Evolution targets (write-key gated). Gate on level + gender (hard, stored); other conditions
     // (item/time/friendship/…) are shown as labels for the table to adjudicate. Each target carries
     // the evolved form's AC, hit die, and types. HP carries over on evolution (poke5e accumulates HP
@@ -1005,6 +1128,10 @@ ipcMain.handle("load-poke5e-pokemon", async (_e, pokemonId: number) => {
       evolveTargets,
       evolveFrom: { ac: typeof pk.ac === "number" ? pk.ac : null, hitDie: speciesEntry?.hitDice ?? null, hpMax: Number(pk.hp_max) || null },
       asiPending: evoAsiStatus(String(pokemonId), pk, dex),
+      path: pathPanel(editions.rules),
+      rulesEdition: editions.rules, // poke5e's rules edition (2018 Loyalty vs 2024 Bond wording)
+      // The scores as stored on poke5e, before any path increase — what the evolve dialog writes back from.
+      storedScores: { STR: Number(pk.strength) || 10, DEX: Number(pk.dexterity) || 10, CON: Number(pk.constitution) || 10, INT: Number(pk.intelligence) || 10, WIS: Number(pk.wisdom) || 10, CHA: Number(pk.charisma) || 10 },
     };
   } catch (err) {
     return { ok: false, error: "Couldn't load Pokémon: " + String(err) };
@@ -1017,7 +1144,9 @@ ipcMain.handle("load-poke5e", async (_e, input: string) => {
   try {
     const row = await fetchTrainer(key);
     if (!row) return { ok: false, error: "No trainer found for that link/key — check it and try again" };
-    const { model, hp } = trainerToRollModel(row);
+    const { rules } = await poke5eEditions(); // specializations and paths differ between the 2018 and 2024 rules
+    const choices = pathChoices.get(key) ?? {};
+    const { model, hp } = trainerToRollModel(row, rules, choices);
     current = { data: {} as CharacterData, name: model.name, id: key, model };
     const [inventory, trainerFeats, team] = await Promise.all([
       buildInventory(key).catch(() => []),
@@ -1025,7 +1154,7 @@ ipcMain.handle("load-poke5e", async (_e, input: string) => {
       fetchPokemon((row as any).id).catch(() => []),
     ]);
     // Surface the trainer's Path + Specialisation(s) (read off the trainer row) ahead of their feats.
-    const feats = [...trainerExtras(row), ...trainerFeats];
+    const feats = [...trainerExtras(row, rules, choices), ...trainerFeats];
     // The write key poke5e stores locally ("write:<readKey>") — presence = we can save back.
     const writeKey: string = await ddbView.webContents
       .executeJavaScript(`(function(){try{return localStorage.getItem("write:"+${JSON.stringify(key)})||"";}catch(e){return "";}})()`, true)
@@ -1055,6 +1184,7 @@ ipcMain.handle("load-poke5e", async (_e, input: string) => {
       feats,
       roster,
       teamCount: poke5eCtx.team.size, // # of Pokémon on this trainer (gates the "whole team" rest option)
+      path: pathPanel(rules),
     };
   } catch (err) {
     return { ok: false, error: "Couldn't reach poke5e: " + String(err) };
@@ -2020,34 +2150,68 @@ ipcMain.handle("poke5e-remove-held-item", async (_e, pokemonId: number, rowId: n
 // Pokémon via the same RPCs as the single rest; best-effort per write, with a tally of failures.
 // Heal every Pokémon on the loaded trainer's team in one pass. A long rest (`full`) also cures status
 // and refills every move's PP; a Pokécentre visit only restores HP — PP and status stay as they are.
-async function healTeam(full: boolean) {
+// What resting does to a Pokémon, as poke5e's PokemonResting has it: a long rest restores HP, hit dice,
+// status and PP; a Pokécentre restores HP and status (2024) or everything a long rest does (2018).
+// Nurse 2018's Joy fully heals and cures status. (Bond points also come back on poke5e, but Conduit's
+// update_pokemon call can't write them.)
+type RestKind = "long" | "centre" | "joy";
+function restPlan(kind: RestKind, edition: Poke5eEdition) {
+  const full = kind === "long" || (kind === "centre" && edition === "2018");
+  return { hp: true, status: true, hitDice: full, pp: full };
+}
+async function restPokemon(writeKey: string, pk: any, plan: ReturnType<typeof restPlan>): Promise<number> {
+  let failed = 0;
+  const maxHp = Number(pk.hp_max) || 0;
+  const overrides: Record<string, unknown> = { _hp_cur: maxHp, _hp_max: maxHp };
+  if (plan.status) overrides._status = null;
+  if (plan.hitDice) overrides._hit_dice_cur = Number(pk.hit_dice_max) || Number(pk.level) || 1;
+  try {
+    if (await levelUpPokemonRow(writeKey, pk, overrides)) {
+      pk.hp_cur = maxHp;
+      if (plan.status) pk.status = null;
+      if (plan.hitDice) pk.hit_dice_cur = overrides._hit_dice_cur;
+    } else failed++;
+  } catch { failed++; }
+  if (plan.pp) {
+    try {
+      const moveset = await fetchMoveset(Number(pk.id)).catch(() => [] as any[]);
+      for (const lm of moveset) {
+        const cur = Number(lm.pp_cur) || 0, max = Number(lm.pp_max) || 0;
+        if (max > 0 && cur < max) {
+          const ok = await updateMovePp(writeKey, Number(lm.id), String(lm.move_id), max, max, (lm as any).notes ?? "").catch(() => false);
+          if (!ok) failed++;
+        }
+      }
+    } catch { failed++; }
+  }
+  return failed;
+}
+async function healTeam(kind: RestKind) {
   if (!poke5eCtx?.writeKey) return { ok: false, error: "This trainer is read-only (no write key)" };
   const writeKey = poke5eCtx.writeKey;
-  const team = [...poke5eCtx.team.values()];
+  const { rules } = await poke5eEditions();
+  const plan = restPlan(kind, rules);
+  // Joy heals "up to six Pokémon of your choice" — the first six on the team.
+  const team = [...poke5eCtx.team.values()].slice(0, kind === "joy" ? 6 : undefined);
   let rested = 0, failed = 0;
-  for (const pk of team) {
-    const maxHp = Number(pk.hp_max) || 0;
-    try { if (await updatePokemonHp(writeKey, pk, maxHp, maxHp)) pk.hp_cur = maxHp; else failed++; } catch { failed++; }
-    if (full) {
-      try { if (await updatePokemonStatus(writeKey, pk, null)) pk.status = null; } catch { failed++; }
-      try {
-        const moveset = await fetchMoveset(Number(pk.id)).catch(() => [] as any[]);
-        for (const lm of moveset) {
-          const cur = Number(lm.pp_cur) || 0, max = Number(lm.pp_max) || 0;
-          if (max > 0 && cur < max) {
-            const ok = await updateMovePp(writeKey, Number(lm.id), String(lm.move_id), max, max, (lm as any).notes ?? "").catch(() => false);
-            if (!ok) failed++;
-          }
-        }
-      } catch { failed++; }
-    }
-    rested++;
-  }
+  for (const pk of team) { failed += await restPokemon(writeKey, pk, plan); rested++; }
   schedulePoke5ePaneRefresh();
-  return { ok: true, rested, failed };
+  return { ok: true, rested, failed, plan, edition: rules };
 }
-ipcMain.handle("poke5e-long-rest-team", () => healTeam(true));
-ipcMain.handle("poke5e-pokecentre", () => healTeam(false));
+ipcMain.handle("poke5e-long-rest-team", () => healTeam("long"));
+ipcMain.handle("poke5e-pokecentre", () => healTeam("centre"));
+ipcMain.handle("poke5e-joy", () => healTeam("joy"));
+// One Pokémon (the one on screen): the same rest rules, for a single-Pokémon long rest or Pokécentre.
+ipcMain.handle("poke5e-rest-pokemon", async (_e, kind: RestKind) => {
+  if (!poke5eCtx?.writeKey || !current || !String(current.id).startsWith("pmon:")) return { ok: false, error: "Open one of this trainer's Pokémon (with its write key)" };
+  const pk = poke5eCtx.team.get(Number(String(current.id).slice(5)));
+  if (!pk) return { ok: false, error: "Pokémon not loaded" };
+  const { rules } = await poke5eEditions();
+  const plan = restPlan(kind, rules);
+  const failed = await restPokemon(poke5eCtx.writeKey, pk, plan);
+  schedulePoke5ePaneRefresh();
+  return { ok: !failed, failed, plan, edition: rules, error: failed ? "Some of the rest wasn't saved to poke5e" : undefined };
+});
 
 // Forget a trainer's keys in the poke5e web pane's own local list (so its page drops it too).
 async function forgetTrainerInPane(readKey: string) {
@@ -2266,7 +2430,10 @@ async function levelUpSubject(): Promise<{ kind: "pokemon" | "trainer"; row: any
     if (!row) return { error: "Couldn't fetch that Pokémon from poke5e." };
     const [feats, dex] = await Promise.all([fetchPokemonFeats(pid).catch(() => []), ensurePokedex().catch(() => [] as DexEntry[])]);
     const species = dex.find((e) => e.id === String(row.species));
-    const hp = levelHpMod(row.constitution, (Array.isArray(feats) ? feats : []).map((f: any) => f.name));
+    // A path's CON increase (Max Potential / Tactical Mastery) counts towards the level's HP.
+    const pm = poke5eCtx.trainerRow ? pokemonPathMods(poke5eCtx.trainerRow, edition, pathChoices.get(poke5eCtx.readKey) ?? {}, { id: Number(row.id), types: pokemonTypes(row) }) : null;
+    const conBonus = (pm?.abilities ?? []).filter((a) => a.ability === "con").reduce((n, a) => n + a.value, 0);
+    const hp = levelHpMod((Number(row.constitution) || 10) + conBonus, (Array.isArray(feats) ? feats : []).map((f: any) => f.name));
     const name = (row.nickname && String(row.nickname).trim()) || species?.name || row.species || "Pokémon";
     return { kind: "pokemon", row, name, die: pokemonHitDie(row, species?.hitDice), ...hp, edition };
   }

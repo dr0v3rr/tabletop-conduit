@@ -977,3 +977,31 @@ body.dex-open .top, body.dex-open #sheet, body.dex-open #loader { max-width: 400
   .more-btn.needs-bind { animation: none; border-color: #e0a24a; color: #ffd28a; background: rgba(224, 162, 74, .16); }
   .mm-item.needs-bind { animation: none; color: #ffd28a; background: rgba(224, 162, 74, .14); }
 }
+
+/* Disabled moves & abilities (a failed save against Disable, Torment, Imprison, …) */
+.stag.off { display: inline-block; color: #ff7a5c; border-color: #6a3328; background: rgba(255,122,92,.12); } /* inline-block: not struck through with the name */
+.roll-line.move-off { opacity: .55; }
+.roll-line.move-off .label { text-decoration: none; } /* strike the name only, not the DISABLED tag */
+.roll-line.move-off .label .nm { text-decoration: line-through; text-decoration-color: #ff7a5c; }
+.disable-btn { float: none; }
+.mini-btn.disable-btn.on { color: #ff7a5c; border-color: #6a3328; background: rgba(255,122,92,.12); }
+.feat.feat-off .feat-desc { opacity: .5; text-decoration: line-through; text-decoration-color: var(--muted); }
+.feat.feat-off .feat-name { color: var(--muted); }
+
+/* Trainer path panel (poke5e) */
+.path-res { margin-left: auto; font-size: 11px; color: var(--muted); font-weight: 600; }
+.path-box { display: flex; flex-direction: column; gap: 8px; }
+.path-acts { display: flex; flex-wrap: wrap; gap: 6px; }
+.path-act { float: none; }
+.path-act:disabled { opacity: .45; cursor: default; }
+.path-boosts { display: flex; flex-wrap: wrap; gap: 6px; }
+.path-boost { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600; color: #e0a24a; border: 1px solid #5a4a2e; background: rgba(224,162,74,.12); border-radius: 999px; padding: 2px 4px 2px 9px; }
+.path-x { background: transparent; border: none; color: inherit; cursor: pointer; font-size: 11px; padding: 0 4px; }
+.path-n { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.path-n input { width: 64px; background: var(--panel2); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
+.path-n .mini-btn { float: none; }
+.path-choices { display: grid; grid-template-columns: 1fr; gap: 6px; border-top: 1px solid var(--line); padding-top: 8px; }
+.path-choice { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.path-choice span { flex: 1; min-width: 0; }
+.path-choice select, .path-choice input { max-width: 55%; background: var(--panel2); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; font: inherit; font-size: 12px; }
+.cm-path { display: flex; align-items: center; gap: 6px; cursor: pointer; }
